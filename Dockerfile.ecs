@@ -85,23 +85,31 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
         bash-completion \
         build-essential \
         curl \
+        # MySQL development headers
         default-libmysqlclient-dev \
         gettext \
+        # Git for git-checkout dependencies
         git \
         libffi-dev \
         libjpeg-dev \
         libmagic-dev \
+        # GeoIP lookups
         libmaxminddb-dev \
         libmaxminddb0 \
+        # Regex routing in uWSGI
         libpcre3-dev \
+        # SVG rendering for theme previews
         librsvg2-bin \
         libsasl2-dev \
         libxml2-dev \
         libxslt-dev \
         locales \
+        # MySQL command-line client
         mysql-client \
+        # PNG optimisation for uploaded images
         pngcrush \
         swig \
+        # Makefile and UI tests require uuid
         uuid \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \

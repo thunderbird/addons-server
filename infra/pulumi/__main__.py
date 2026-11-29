@@ -16,7 +16,9 @@ Architecture:
 
 Stage deploys use ATN_STAGE_IMAGE_DIGEST and ATN_STAGE_WRITABLE.
 See README.md for the stage preview and release procedure.
-Pulumi.stage.yaml pins the AWS region and config.stage.yaml defines the resources.
+The AWS region is pinned in Pulumi.stage.yaml (required by
+pulumi-aws 6.65.0 to avoid a provider diff bug, pulumi/pulumi-aws#5652).
+The stage resources are defined in config.stage.yaml.
 """
 
 import json
@@ -899,7 +901,7 @@ def main():
             broker_name=mq_config.get("broker_name", f"{project.name_prefix}-rabbitmq"),
             engine_type="RabbitMQ",  # AWS here returns mixed case; must match to avoid perpetual diff
             engine_version=mq_config.get("engine_version", "3.13"),
-            host_instance_type=mq_config["host_instance_type"],
+            host_instance_type=mq_config.get("host_instance_type", "mq.t3.micro"),
             deployment_mode=mq_config.get("deployment_mode", "SINGLE_INSTANCE"),
             publicly_accessible=mq_config.get("publicly_accessible", False),
             auto_minor_version_upgrade=mq_config.get(
@@ -1267,7 +1269,6 @@ def main():
     # Outputs
     # =========================================================================
     # Export useful values for reference
-    pulumi.export("stage_image_digest", image_digest)
     if vpc_resource:
         pulumi.export("vpc_id", vpc_resource.id)
     if private_subnets:
