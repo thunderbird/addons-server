@@ -76,42 +76,35 @@ RUN echo "deb http://archive.debian.org/debian stretch main contrib non-free" > 
 ADD docker/debian-stretch-backports-repo /etc/apt/sources.list.d/backports.list
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
 # Install system dependencies
 # Note: Debian Stretch is EOL, some packages have dependency issues
 # We skip libssl-dev as it has broken deps in the archive; cryptography is pre-built in pip
-RUN apt-get update && apt-get install -y \
-        # General dependencies
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && apt-get update && apt-get install -y \
         bash-completion \
         build-essential \
         curl \
+        default-libmysqlclient-dev \
+        gettext \
+        git \
+        libffi-dev \
         libjpeg-dev \
+        libmagic-dev \
+        libmaxminddb-dev \
+        libmaxminddb0 \
+        libpcre3-dev \
+        librsvg2-bin \
         libsasl2-dev \
         libxml2-dev \
         libxslt-dev \
         locales \
-        zlib1g-dev \
-        libffi-dev \
-        libmagic-dev \
-        libpcre3-dev \
         mime-support \
-        # Git for git-checkout dependencies
-        git \
-        # MySQL client and development headers
         mysql-client \
-        default-libmysqlclient-dev \
-        swig \
-        gettext \
-        # SVG rendering for theme previews
-        librsvg2-bin \
-        # PNG optimisation for uploaded images
         pngcrush \
-        # Makefile and UI tests require uuid
+        swig \
         uuid \
-        # GeoIP lookups
-        libmaxminddb0 \
-        libmaxminddb-dev \
+        zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 

@@ -22,6 +22,7 @@ from olympia.versions.models import Version
 # The version detail page redirects to the version within pagination, so we
 # need to enforce the number of versions per page.
 PER_PAGE = 30
+XPI_CONTENT_TYPE = 'application/x-xpinstall'
 addon_view = addon_view_factory(Addon.objects.valid)
 
 log = olympia.core.logger.getLogger('z.versions')
@@ -92,7 +93,7 @@ def public_download(request, addon_id, filename, attachment=None):
             version__addon__in=enabled_addons, version__deleted=False,
             version__channel=amo.RELEASE_CHANNEL_LISTED)
         path = file_.file_path
-        content_type = 'application/x-xpinstall'
+        content_type = XPI_CONTENT_TYPE
     if not os.path.isfile(path):
         raise http.Http404()
     response = HttpResponseSendFile(request, path, content_type=content_type)
@@ -122,7 +123,7 @@ def download_file(request, file_id, type=None, file_=None, addon=None):
                     request, addon, dev=True, ignore_disabled=True)):
             return HttpResponseSendFile(
                 request, file_.guarded_file_path,
-                content_type='application/x-xpinstall')
+                content_type=XPI_CONTENT_TYPE)
         else:
             log.info(
                 u'download file {file_id}: addon/file disabled and '
@@ -136,7 +137,7 @@ def download_file(request, file_id, type=None, file_=None, addon=None):
                     request, addon, dev=True, ignore_disabled=True)):
             return HttpResponseSendFile(
                 request, file_.file_path,
-                content_type='application/x-xpinstall')
+                content_type=XPI_CONTENT_TYPE)
         else:
             log.info(
                 u'download file {file_id}: version is unlisted and '
