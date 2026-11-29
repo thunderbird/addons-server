@@ -116,51 +116,25 @@ REVIEWER_ATTACHMENTS_PATH = MEDIA_ROOT + '/reviewer_attachment'
 
 FILESYSTEM_CACHE_ROOT = NETAPP_STORAGE_ROOT + '/cache'
 
-DATABASES = {}
-DATABASES['default'] = {
-        'NAME': 'addons_mozilla_org',
-        'USER': _mysql_secret['username'],
-        'PASSWORD': _mysql_secret['password'],
-        'HOST': _mysql_secret['host'],
-        'PORT': str(_mysql_secret['port']),
-}
-DATABASES['default']['ENGINE'] = 'django.db.backends.mysql'
-# Run all views in a transaction (on master) unless they are decorated not to.
-DATABASES['default']['ATOMIC_REQUESTS'] = True
-# Pool our database connections up for 300 seconds
-DATABASES['default']['CONN_MAX_AGE'] = 300
-DATABASES['default']['OPTIONS'] = {'sql_mode': 'STRICT_ALL_TABLES'}
-DATABASES['default']['TEST'] = {
-    'CHARSET': 'utf8',
-    'COLLATION': 'utf8_general_ci'
-}
-
-DATABASES['slave'] = {
-        'NAME': 'addons_mozilla_org',
-        'USER': _mysql_secret['username'],
-        'PASSWORD': _mysql_secret['password'],
-        # Use the same host as default; the old value 'database.services.atn-stage'
-        # is a private DNS name in a PHZ not resolvable from the ECS VPC
-        # For stage, reading from the primary is acceptable
-        'HOST': _mysql_secret['host'],
-        'PORT': str(_mysql_secret['port']),
-}
-# Do not open a transaction for every view on the slave DB.
-DATABASES['slave']['ATOMIC_REQUESTS'] = False
-DATABASES['slave']['ENGINE'] = 'django.db.backends.mysql'
-# Pool our database connections up for 300 seconds
-DATABASES['slave']['CONN_MAX_AGE'] = 300
-DATABASES['slave']['OPTIONS'] = {'sql_mode': 'STRICT_ALL_TABLES'}
-
+# VersionCheck uses the raw credentials. Both Django aliases read the stage
+# primary and use Olympia's MySQL backend for its custom model fields.
 SERVICES_DATABASE = {
-        'NAME': 'addons_mozilla_org',
-        'USER': _mysql_secret['username'],
-        'PASSWORD': _mysql_secret['password'],
-        # Same fix as slave above
-        'HOST': _mysql_secret['host'],
-        'PORT': str(_mysql_secret['port']),
+    'NAME': 'addons_mozilla_org',
+    'USER': _mysql_secret['username'],
+    'PASSWORD': _mysql_secret['password'],
+    'HOST': _mysql_secret['host'],
+    'PORT': str(_mysql_secret['port']),
 }
-
+_stage_database = dict(
+    SERVICES_DATABASE,
+    ENGINE='olympia.core.db.mysql',
+    CONN_MAX_AGE=300,
+    OPTIONS={'sql_mode': 'STRICT_ALL_TABLES'})
+DATABASES = {
+    'default': dict(_stage_database, ATOMIC_REQUESTS=True,
+                    TEST={'CHARSET': 'utf8', 'COLLATION': 'utf8_general_ci'}),
+    'slave': dict(_stage_database, ATOMIC_REQUESTS=False),
+}
 SLAVE_DATABASES = ['slave']
 
 CACHE_MIDDLEWARE_KEY_PREFIX = CACHE_KEY_PREFIX

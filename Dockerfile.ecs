@@ -95,6 +95,7 @@ RUN apt-get update && apt-get install -y \
         libffi-dev \
         libmagic-dev \
         libpcre3-dev \
+        mime-support \
         # Git for git-checkout dependencies
         git \
         # MySQL client and development headers

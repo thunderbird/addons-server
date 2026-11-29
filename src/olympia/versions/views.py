@@ -83,6 +83,7 @@ def public_download(request, addon_id, filename, attachment=None):
         if (filename not in (persona.header, persona.footer) and
                 path not in previews):
             raise http.Http404()
+        content_type = mimetypes.guess_type(filename)[0]
     else:
         file_ = get_object_or_404(
             File.objects.select_related('version').exclude(
@@ -91,11 +92,10 @@ def public_download(request, addon_id, filename, attachment=None):
             version__addon__in=enabled_addons, version__deleted=False,
             version__channel=amo.RELEASE_CHANNEL_LISTED)
         path = file_.file_path
+        content_type = 'application/x-xpinstall'
     if not os.path.isfile(path):
         raise http.Http404()
-    content_type = mimetypes.guess_type(filename)[0]
-    response = HttpResponseSendFile(
-        request, path, content_type=content_type or 'application/octet-stream')
+    response = HttpResponseSendFile(request, path, content_type=content_type)
     if attachment:
         response['Content-Disposition'] = 'attachment'
     return response

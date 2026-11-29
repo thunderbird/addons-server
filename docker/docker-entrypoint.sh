@@ -115,7 +115,7 @@ start_web() {
         --route-uri="^/([a-z]{2,3})(-[A-Z]{2,3})?/(firefox|android)/(.*) redirect-302:https://addons.mozilla.org/\$1\$2/\$3/\$4" \
         --collect-header="X-Accel-Redirect X_SENDFILE" \
         --collect-header="Content-Disposition SENDFILE_CONTENT" \
-        --response-route-if-not="empty:\${X_SENDFILE} addheader:Content-Disposition:\${SENDFILE_CONTENT}" \
+        --response-route-if-not="empty:\${SENDFILE_CONTENT} addheader:Content-Disposition:\${SENDFILE_CONTENT}" \
         --response-route-if-not="empty:\${X_SENDFILE} static:\${X_SENDFILE}" \
         --stats=:9191 \
         --stats-http \
