@@ -186,7 +186,7 @@ def render_error(request, error, next_path=None, format=None):
     return response
 
 
-def parse_next_path(state_parts):
+def parse_next_path(state_parts, request_id):
     next_path = None
     if len(state_parts) == 2:
         # The = signs will be stripped off so we need to add them back
@@ -195,8 +195,11 @@ def parse_next_path(state_parts):
         try:
             next_path = base64.urlsafe_b64decode(
                 force_bytes(encoded_path)).decode('utf-8')
-        except (TypeError, ValueError):
-            log.info('Error decoding next_path')
+        except (TypeError, ValueError) as exc:
+            reason = ('invalid UTF-8' if isinstance(exc, UnicodeError)
+                      else 'invalid Base64')
+            log.info('Invalid FxA return path [request_id={}]: {}'.format(
+                request_id, reason))
     if not is_safe_url(next_path, allowed_hosts=(settings.DOMAIN,)):
         next_path = None
     return next_path
@@ -224,7 +227,7 @@ def with_user(format, config=None):
 
             state_parts = data.get('state', '').split(':', 1)
             state = state_parts[0]
-            next_path = parse_next_path(state_parts)
+            next_path = parse_next_path(state_parts, request.request_id)
             if not data.get('code'):
                 log.info('No code provided.')
                 return render_error(

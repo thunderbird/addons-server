@@ -419,7 +419,12 @@ class TestWithUser(TestCase):
             'code': 'foo',
             'state': u'some-blob:/raw/path',
         }
-        args, kwargs = self.fn(self.request)
+        self.request.request_id = 'test-request-id'
+        with mock.patch.object(views.log, 'info') as log_info:
+            args, kwargs = self.fn(self.request)
+        log_info.assert_called_once_with(
+            'Invalid FxA return path [request_id=test-request-id]: '
+            'invalid Base64')
         assert args == (self, self.request)
         assert kwargs == {
             'user': self.user,
@@ -1442,7 +1447,7 @@ class TestParseNextPath(TestCase):
 
     def test_plain_path(self):
         parts = ['deadcafe', 'L2VuLVVTL2FkZG9ucy9teS1hZGRvbi8']
-        next_path = views.parse_next_path(parts)
+        next_path = views.parse_next_path(parts, 'test-request-id')
         assert next_path == '/en-US/addons/my-addon/'
 
     def test_unicode_path(self):
@@ -1451,7 +1456,7 @@ class TestParseNextPath(TestCase):
             'L2VuLVVTL2ZpcmVmb3gvYWRkb24vZMSZbMOuY8Otw7jDuXMtcMOkw7HEjcOla8SZL'
             'z9zcmM9aHAtZGwtZmVhdHVyZWQ',
         ]
-        next_path = views.parse_next_path(parts)
+        next_path = views.parse_next_path(parts, 'test-request-id')
         assert next_path == (
             u'/en-US/firefox/addon/dęlîcíøùs-päñčåkę/?src=hp-dl-featured')
 
@@ -1460,7 +1465,11 @@ class TestParseNextPath(TestCase):
             '09aedd38eebd72e896250ae5b7ea9c0172542b6cec7683e58227e5670df12fb2',
             'l2vulvvtl2rldmvsb3blcnmv'
         ]
-        next_path = views.parse_next_path(parts)
+        with mock.patch.object(views.log, 'info') as log_info:
+            next_path = views.parse_next_path(parts, 'test-request-id')
+        log_info.assert_called_once_with(
+            'Invalid FxA return path [request_id=test-request-id]: '
+            'invalid UTF-8')
         assert next_path is None
 
 
