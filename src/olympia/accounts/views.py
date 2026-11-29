@@ -120,15 +120,14 @@ def find_user(identity):
         return None
     except UserProfile.MultipleObjectsReturned:
         # This shouldn't happen, so let it raise.
-        log.error(
-            'Found multiple users for {email} and {uid}'.format(**identity))
+        log.error('Found multiple users matching an FxA profile')
         raise
 
 
 def register_user(sender, request, identity):
     user = UserProfile.objects.create_user(
         email=identity['email'], username=None, fxa_id=identity['uid'])
-    log.info('Created user {} from FxA'.format(user))
+    log.info('Created user %s from FxA', user.pk)
     login_user(sender, request, user, identity)
     return user
 
@@ -138,11 +137,7 @@ def update_user(user, identity):
     that is used as part of the session/api token generation."""
     if (user.fxa_id != identity['uid'] or
             user.email != identity['email']):
-        log.info(
-            'Updating user info from FxA for {pk}. Old {old_email} {old_uid} '
-            'New {new_email} {new_uid}'.format(
-                pk=user.pk, old_email=user.email, old_uid=user.fxa_id,
-                new_email=identity['email'], new_uid=identity['uid']))
+        log.info('Updating user info from FxA for %s', user.pk)
         user.update(fxa_id=identity['uid'], email=identity['email'])
     if user.auth_id is None:
         # If the user didn't have an auth id (old user account created before
@@ -152,7 +147,7 @@ def update_user(user, identity):
 
 def login_user(sender, request, user, identity):
     update_user(user, identity)
-    log.info('Logging in user {} from FxA'.format(user))
+    log.info('Logging in user %s from FxA', user.pk)
     user_logged_in.send(sender=sender, request=request, user=user)
     login(request, user)
 
@@ -196,9 +191,7 @@ def parse_next_path(state_parts):
             next_path = base64.urlsafe_b64decode(
                 force_bytes(encoded_path)).decode('utf-8')
         except (TypeError, ValueError):
-            log.info('Error decoding next_path {}'.format(
-                encoded_path))
-            pass
+            log.info('Error decoding FxA next path')
     if not is_safe_url(next_path, allowed_hosts=(settings.DOMAIN,)):
         next_path = None
     return next_path
@@ -233,11 +226,7 @@ def with_user(format, config=None):
                     request, ERROR_NO_CODE, next_path=next_path, format=format)
             elif (not request.session.get('fxa_state') or
                     request.session['fxa_state'] != state):
-                log.info(
-                    'State mismatch. URL: {url} Session: {session}'.format(
-                        url=data.get('state'),
-                        session=request.session.get('fxa_state'),
-                    ))
+                log.info('FxA state mismatch')
                 return render_error(
                     request, ERROR_STATE_MISMATCH, next_path=next_path,
                     format=format)
@@ -257,7 +246,7 @@ def with_user(format, config=None):
             try:
                 identity = verify.fxa_identify(data['code'], config=fxa_config)
             except verify.IdentificationError:
-                log.info('Profile not found. Code: {}'.format(data['code']))
+                log.info('Could not identify user with FxA')
                 return render_error(
                     request, ERROR_NO_PROFILE, next_path=next_path,
                     format=format)

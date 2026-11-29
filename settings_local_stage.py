@@ -22,12 +22,14 @@ def get_secret(secret_name, region_name="us-west-2"):
     client = boto3.client(service_name='secretsmanager', region_name=region_name)
     try:
         response = client.get_secret_value(SecretId=secret_name)
-        secret = response['SecretString']
-        # Try to parse as JSON, otherwise return raw string
-        try:
-            secret = json.loads(secret)
-        except json.JSONDecodeError:
-            pass
+        if 'SecretBinary' in response:
+            secret = response['SecretBinary']
+        else:
+            secret = response['SecretString']
+            try:
+                secret = json.loads(secret)
+            except json.JSONDecodeError:
+                pass
         _secrets_cache[secret_name] = secret
         return secret
     except ClientError as e:
@@ -69,8 +71,6 @@ EMAIL_DENY_LIST = ''
 
 SEND_REAL_EMAIL = False
 ENV = 'tbstage'
-DEBUG = True
-DEBUG_PROPAGATE_EXCEPTIONS = True
 SESSION_COOKIE_SECURE = True
 ENABLE_ADDON_SIGNING = False
 
@@ -241,8 +241,16 @@ GOOGLE_ANALYTICS_CREDENTIALS['token_expiry'] = datetime.datetime(2013, 1, 3, 1, 
 
 GEOIP_URL = 'https://geo.services.mozilla.com'
 
-# 256-byte AES key file for encrypting developer api keys. Mind the dictionary format.
-AES_KEYS = {'api_key:secret': '/data/aeskeys/api_key_secret.key'}
+# django-aesfield calls this module's lookup when it needs the passphrase.
+AES_METHOD = __name__
+
+
+def lookup(key):
+    """Resolve the encryption passphrase for legacy developer API credentials."""
+    if key != 'api_key:secret':
+        raise ValueError('Unknown AES key alias')
+    return get_secret('atn/stage/api_key_secret')
+
 
 # Signing
 SIGNING_SERVER = '' # TODO SIGNING SERVER?
@@ -253,17 +261,23 @@ GOOGLE_ANALYTICS_DOMAIN = 'addons-stage.thunderbird.net'
 
 NEWRELIC_ENABLE = False
 
+# The legacy two-field secret uses production FxA. A provider switch supplies
+# all three hosts in the same Secrets Manager version as the client pair.
+_stage_fxa_config = {
+    'client_id': _fxa_secret['client_id'],
+    'client_secret': _fxa_secret['client_secret'],
+    'content_host': 'https://accounts.firefox.com',
+    'oauth_host': 'https://oauth.accounts.firefox.com/v1',
+    'profile_host': 'https://profile.accounts.firefox.com/v1',
+    'redirect_url': 'https://%s/api/v3/accounts/authenticate/' % DOMAIN,
+    'scope': 'profile',
+}
+_fxa_host_keys = ('content_host', 'oauth_host', 'profile_host')
+if any(key in _fxa_secret for key in _fxa_host_keys):
+    _stage_fxa_config.update({key: _fxa_secret[key] for key in _fxa_host_keys})
+
 FXA_CONFIG = {
-    'default': {
-        'client_id': _fxa_secret['client_id'],
-        'client_secret': _fxa_secret['client_secret'],
-        'content_host': 'https://accounts.firefox.com',
-        'oauth_host': 'https://oauth.accounts.firefox.com/v1',
-        'profile_host': 'https://profile.accounts.firefox.com/v1',
-        'redirect_url':
-            'https://%s/api/v3/accounts/authenticate/' % DOMAIN,
-        'scope': 'profile',
-    },
+    'default': _stage_fxa_config,
     'internal': {
         'client_id': '',
         'client_secret': '',
@@ -274,17 +288,7 @@ FXA_CONFIG = {
             'https://addons-admin.stage.mozaws.net/fxa-authenticate',
         'scope': 'profile',
     },
-    'amo': {
-        'client_id': _fxa_secret['client_id'],
-        'client_secret': _fxa_secret['client_secret'],
-        'content_host': 'https://accounts.firefox.com',
-        'oauth_host': 'https://oauth.accounts.firefox.com/v1',
-        'profile_host': 'https://profile.accounts.firefox.com/v1',
-        'redirect_url':
-            'https://addons-stage.thunderbird.net/api/v3/accounts/authenticate/',
-        'scope': 'profile',
-        'skip_register_redirect': True,
-    },
+    'amo': dict(_stage_fxa_config, skip_register_redirect=True),
 }
 DEFAULT_FXA_CONFIG_NAME = 'default'
 INTERNAL_FXA_CONFIG_NAME = 'internal'

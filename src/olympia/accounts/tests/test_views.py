@@ -101,7 +101,7 @@ class TestLoginStartBaseView(WithDynamicEndpoints, TestCase):
         assert parse_qs(url.query) == {
             'action': ['signin'],
             'client_id': ['amodefault'],
-            'redirect_url': ['https://addons.mozilla.org/fxa-authenticate'],
+            'redirect_uri': ['https://addons.mozilla.org/fxa-authenticate'],
             'scope': ['profile'],
             'state': ['arandomstring'],
         }
@@ -603,7 +603,7 @@ class TestWithUser(TestCase):
             'acr_values': ['AAL2'],
             'action': ['signin'],
             'client_id': [fxa_config['client_id']],
-            'redirect_url': [fxa_config['redirect_url']],
+            'redirect_uri': [fxa_config['redirect_url']],
             'scope': [fxa_config['scope']],
             'state': ['some-blob:{next_path}'.format(
                 next_path=force_text(next_path))],

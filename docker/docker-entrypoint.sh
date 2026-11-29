@@ -72,6 +72,15 @@ start_web() {
     # Update product details before starting
     python3 manage.py update_product_details || log_warn "Failed to update product details"
 
+    # Source archives and reviewer attachments share the uploads root.
+    # Map only the public image directories; Django authorizes downloads.
+    local media_root="${NETAPP_STORAGE_ROOT:-/tmp/storage}/shared_storage/uploads"
+    local -a media_maps=()
+    local dir
+    for dir in addon_icons previews userpics version-previews; do
+        media_maps+=("--static-map=/user-media/$dir/=$media_root/$dir/")
+    done
+
     exec uwsgi \
         --module=olympia.wsgi:django_app \
         --master \
@@ -98,14 +107,12 @@ start_web() {
         --disable-write-exception \
         --log-5xx \
         --log-slow=1000 \
+        --log-format='%(method) %(var.PATH_INFO) %(proto) %(status) %(rsize) bytes %(msecs) ms' \
         --static-map=/static=/data/olympia/site-static/ \
-        --static-map=/user-media=${NETAPP_STORAGE_ROOT:-/tmp/storage}/shared_storage/uploads/ \
-        --static-safe=${NETAPP_STORAGE_ROOT:-/tmp/storage}/shared_storage/uploads/ \
-        --static-safe=${NETAPP_STORAGE_ROOT:-/tmp/storage}/files/ \
-        --static-expires=/* 7776000 \
+        "${media_maps[@]}" \
+        --static-expires='/* 7776000' \
         --route-if="equal:\${HTTP_X_FORWARDED_PROTO};http redirect-permanent:https://addons-stage.thunderbird.net\${REQUEST_URI}" \
         --route-uri="^/([a-z]{2,3})(-[A-Z]{2,3})?/(firefox|android)/(.*) redirect-302:https://addons.mozilla.org/\$1\$2/\$3/\$4" \
-        --route-uri="^/user-media/addons/_attachments/(.*) addheader:Content-Disposition: attachment" \
         --collect-header="X-Accel-Redirect X_SENDFILE" \
         --collect-header="Content-Disposition SENDFILE_CONTENT" \
         --response-route-if-not="empty:\${X_SENDFILE} addheader:Content-Disposition:\${SENDFILE_CONTENT}" \

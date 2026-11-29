@@ -69,6 +69,24 @@ def update_info_redirect(request, version_id):
                     permanent=True)
 
 
+@non_atomic_requests
+def public_download(request, addon_id, filename, attachment=None):
+    """Serve the public media URL shared by website and VersionCheck links."""
+    enabled_addons = Addon.objects.enabled().exclude(status=amo.STATUS_DISABLED)
+    file_ = get_object_or_404(
+        File.objects.select_related('version').exclude(status=amo.STATUS_DISABLED),
+        filename=filename, version__addon_id=addon_id,
+        version__addon__in=enabled_addons, version__deleted=False,
+        version__channel=amo.RELEASE_CHANNEL_LISTED)
+    if not os.path.isfile(file_.file_path):
+        raise http.Http404()
+    response = HttpResponseSendFile(
+        request, file_.file_path, content_type='application/x-xpinstall')
+    if attachment:
+        response['Content-Disposition'] = 'attachment'
+    return response
+
+
 # Should accept junk at the end for filename goodness.
 @non_atomic_requests
 def download_file(request, file_id, type=None, file_=None, addon=None):

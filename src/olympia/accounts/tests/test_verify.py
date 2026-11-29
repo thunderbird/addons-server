@@ -65,12 +65,14 @@ class TestToken(TestCase):
             'client_id': 'test-client-id',
             'client_secret': "don't look",
             'oauth_host': 'https://app.fxa/oauth/v1',
+            'redirect_url': 'https://addons.test/fxa',
         })
         assert token == token_data
         self.post.assert_called_with('https://app.fxa/oauth/v1/token', data={
             'code': 'token-plz',
             'client_id': 'test-client-id',
             'client_secret': "don't look",
+            'redirect_uri': 'https://addons.test/fxa',
         })
 
     def test_no_token(self):
