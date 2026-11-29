@@ -1166,7 +1166,7 @@ def main():
         # (not Resource: * which would allow privilege escalation)
         worker_cluster_arn = fargate_services["worker"].resources["cluster"].arn
         scheduler_policy_doc = pulumi.Output.all(
-            cron_task_definition.arn,
+            cron_task_definition.arn_without_revision,
             cron_execution_role.arn,
             cron_task_role.arn,
             worker_cluster_arn,
@@ -1179,7 +1179,7 @@ def main():
                             "Sid": "RunTask",
                             "Effect": "Allow",
                             "Action": ["ecs:RunTask"],
-                            "Resource": [args[0]],
+                            "Resource": [f"{args[0]}:*"],
                             "Condition": {"ArnEquals": {"ecs:cluster": args[3]}},
                         },
                         {

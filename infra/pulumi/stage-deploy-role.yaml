@@ -27,6 +27,7 @@ Resources:
                   - application-autoscaling:DescribeScalableTargets
                   - application-autoscaling:ListTagsForResource
                   - ec2:DescribeAvailabilityZones
+                  - ec2:DescribeNetworkInterfaceAttribute
                   - ec2:DescribeNetworkInterfaces
                   - ec2:DescribeSecurityGroupRules
                   - ec2:DescribeSecurityGroups
@@ -36,7 +37,11 @@ Resources:
                   - ecs:DescribeTasks
                   - ecs:ListTagsForResource
                   - ecs:ListTasks
-                  - elasticfilesystem:Describe*
+                  - elasticfilesystem:DescribeAccessPoints
+                  - elasticfilesystem:DescribeFileSystems
+                  - elasticfilesystem:DescribeLifecycleConfiguration
+                  - elasticfilesystem:DescribeMountTargets
+                  - elasticfilesystem:DescribeMountTargetSecurityGroups
                   - elasticfilesystem:ListTagsForResource
                   - mq:ListBrokers
                 Resource: "*"
@@ -74,6 +79,13 @@ Resources:
                 Effect: Allow
                 Action: [scheduler:GetSchedule, scheduler:UpdateSchedule]
                 Resource: !Sub arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/thunderbird-addons-stage-cron/thunderbird-addons-stage-*
+              - Sid: PassEcsScalingRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: application-autoscaling.amazonaws.com
               - Sid: PassStageTaskRoles
                 Effect: Allow
                 Action: iam:PassRole

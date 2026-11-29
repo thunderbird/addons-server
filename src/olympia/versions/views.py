@@ -1,3 +1,4 @@
+import mimetypes
 import os
 import six
 
@@ -11,7 +12,7 @@ from olympia import amo
 from olympia.access import acl
 from olympia.addons.decorators import (
     addon_view_factory, owner_or_unlisted_reviewer)
-from olympia.addons.models import Addon
+from olympia.addons.models import Addon, Persona
 from olympia.amo.urlresolvers import reverse
 from olympia.amo.utils import HttpResponseSendFile, render, urlparams
 from olympia.files.models import File
@@ -71,17 +72,30 @@ def update_info_redirect(request, version_id):
 
 @non_atomic_requests
 def public_download(request, addon_id, filename, attachment=None):
-    """Serve the public media URL shared by website and VersionCheck links."""
+    """Serve listed packages and persona images linked by ATN and VersionCheck."""
     enabled_addons = Addon.objects.enabled().exclude(status=amo.STATUS_DISABLED)
-    file_ = get_object_or_404(
-        File.objects.select_related('version').exclude(status=amo.STATUS_DISABLED),
-        filename=filename, version__addon_id=addon_id,
-        version__addon__in=enabled_addons, version__deleted=False,
-        version__channel=amo.RELEASE_CHANNEL_LISTED)
-    if not os.path.isfile(file_.file_path):
+    if not attachment and filename.lower().endswith(
+            ('.png', '.jpg', '.jpeg', '.gif')):
+        persona = get_object_or_404(
+            Persona, addon_id=addon_id, addon__in=enabled_addons)
+        path = persona._image_path(filename)
+        previews = (persona.preview_path, persona.thumb_path, persona.icon_path)
+        if (filename not in (persona.header, persona.footer) and
+                path not in previews):
+            raise http.Http404()
+    else:
+        file_ = get_object_or_404(
+            File.objects.select_related('version').exclude(
+                status=amo.STATUS_DISABLED),
+            filename=filename, version__addon_id=addon_id,
+            version__addon__in=enabled_addons, version__deleted=False,
+            version__channel=amo.RELEASE_CHANNEL_LISTED)
+        path = file_.file_path
+    if not os.path.isfile(path):
         raise http.Http404()
+    content_type = mimetypes.guess_type(filename)[0]
     response = HttpResponseSendFile(
-        request, file_.file_path, content_type='application/x-xpinstall')
+        request, path, content_type=content_type or 'application/octet-stream')
     if attachment:
         response['Content-Disposition'] = 'attachment'
     return response

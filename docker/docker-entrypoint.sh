@@ -110,7 +110,7 @@ start_web() {
         --log-format='%(method) %(var.PATH_INFO) %(proto) %(status) %(rsize) bytes %(msecs) ms' \
         --static-map=/static=/data/olympia/site-static/ \
         "${media_maps[@]}" \
-        --static-expires='/* 7776000' \
+        --static-expires-uri='^/static/ 7776000' \
         --route-if="equal:\${HTTP_X_FORWARDED_PROTO};http redirect-permanent:https://addons-stage.thunderbird.net\${REQUEST_URI}" \
         --route-uri="^/([a-z]{2,3})(-[A-Z]{2,3})?/(firefox|android)/(.*) redirect-302:https://addons.mozilla.org/\$1\$2/\$3/\$4" \
         --collect-header="X-Accel-Redirect X_SENDFILE" \
