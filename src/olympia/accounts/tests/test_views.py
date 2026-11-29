@@ -474,10 +474,18 @@ class TestWithUser(TestCase):
             'next_path': None,
         }
 
+    @mock.patch.object(views.log.logger, 'disabled', False)
     def test_profile_does_not_exist(self):
-        self.fxa_identify.side_effect = verify.IdentificationError
-        self.request.data = {'code': 'foo', 'state': 'some-blob'}
-        self.fn(self.request)
+        self.fxa_identify.side_effect = verify.FxAResponseError(
+            'Profile missing email for fxa-user-id')
+        self.request.data = {'code': 'secret-auth-code', 'state': 'some-blob'}
+        self.request.request_id = 'test-request-id'
+        with self.assertLogs('accounts', level='INFO') as logs:
+            self.fn(self.request)
+        messages = '\n'.join(logs.output)
+        assert 'Profile missing email for fxa-user-id' in messages
+        assert 'test-request-id' in messages
+        assert 'secret-auth-code' not in messages
         self.render_error.assert_called_with(
             self.request, views.ERROR_NO_PROFILE, next_path=None,
             format='json')
@@ -536,6 +544,7 @@ class TestWithUser(TestCase):
             secure=settings.SESSION_COOKIE_SECURE,
             httponly=settings.SESSION_COOKIE_HTTPONLY)
 
+    @mock.patch.object(views.log.logger, 'disabled', False)
     def test_state_does_not_match(self):
         identity = {'uid': '1234', 'email': 'hey@yo.it'}
         self.fxa_identify.return_value = identity
@@ -545,7 +554,12 @@ class TestWithUser(TestCase):
             'state': 'other-blob:{}'.format(
                 force_text(base64.urlsafe_b64encode(b'/next'))),
         }
-        self.fn(self.request)
+        with self.assertLogs('accounts', level='INFO') as logs:
+            self.fn(self.request)
+        messages = '\n'.join(logs.output)
+        assert 'State mismatch' in messages and 'True' in messages
+        assert 'other-blob' not in messages and 'some-blob' not in messages
+        assert self.request.data['state'].split(':')[1] not in messages
         self.render_error.assert_called_with(
             self.request, views.ERROR_STATE_MISMATCH, next_path='/next',
             format='json')

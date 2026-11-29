@@ -196,9 +196,7 @@ def parse_next_path(state_parts):
             next_path = base64.urlsafe_b64decode(
                 force_bytes(encoded_path)).decode('utf-8')
         except (TypeError, ValueError):
-            log.info('Error decoding next_path {}'.format(
-                encoded_path))
-            pass
+            log.info('Error decoding next_path')
     if not is_safe_url(next_path, allowed_hosts=(settings.DOMAIN,)):
         next_path = None
     return next_path
@@ -233,11 +231,10 @@ def with_user(format, config=None):
                     request, ERROR_NO_CODE, next_path=next_path, format=format)
             elif (not request.session.get('fxa_state') or
                     request.session['fxa_state'] != state):
-                log.info(
-                    'State mismatch. URL: {url} Session: {session}'.format(
-                        url=data.get('state'),
-                        session=request.session.get('fxa_state'),
-                    ))
+                log.info('State mismatch. URL state present: {}. '
+                         'Session state present: {}'.format(
+                             bool(state),
+                             bool(request.session.get('fxa_state'))))
                 return render_error(
                     request, ERROR_STATE_MISMATCH, next_path=next_path,
                     format=format)
@@ -256,8 +253,11 @@ def with_user(format, config=None):
                 return response
             try:
                 identity = verify.fxa_identify(data['code'], config=fxa_config)
-            except verify.IdentificationError:
-                log.info('Profile not found. Code: {}'.format(data['code']))
+            except verify.IdentificationError as exc:
+                detail = (str(exc) if isinstance(exc, verify.FxAResponseError)
+                          else type(exc).__name__)
+                log.info('FxA identification failed [request_id={}]: {}'.format(
+                    request.request_id, detail))
                 return render_error(
                     request, ERROR_NO_PROFILE, next_path=next_path,
                     format=format)
