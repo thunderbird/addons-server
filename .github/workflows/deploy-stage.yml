@@ -1,171 +1,113 @@
----
-# Deploy to Stage
-#
-# Runs `pulumi up` against the stage stack after a successful image push to ECR
-# This requires manual approval via the _staging_ environment protection rule
-#
-# Trigger options
-#   - workflow_dispatch: manual trigger from GH Actions UI
-#   - workflow_run: automatically after build-and-push succeeds on stage
-#
-# Authentication: GH OIDC -> AWS IAM role
-# Required secrets: PULUMI_ACCESS_TOKEN, PULUMI_PASSPHRASE
-# Required variables: AWS_ROLE_ARN
-
-name: deploy-stage
-
-concurrency:
-  group: deploy-stage
-  cancel-in-progress: false  # To avoid cancelling in-progress deploys
+name: Deploy stage
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
+      image_digest:
+        required: true
+        type: string
+      amd64_digest:
+        required: true
+        type: string
       preview_only:
-        description: "Run pulumi preview only (no apply)"
-        required: false
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
-
-  workflow_run:
-    workflows: ["Build and Push to ECR"]
-    types: [completed]
-    branches: [stage]
-
-permissions:
-  contents: read
-  id-token: write  # OIDC authn
-
-env:
-  AWS_REGION: us-west-2
-  PULUMI_STACK: thunderbird/thunderbird-addons/stage
+        required: true
+        type: boolean
 
 jobs:
-  # Gate: only proceed if the triggering workflow succeeded (or manual)
-  check-trigger:
-    runs-on: ubuntu-latest
-    outputs:
-      should-deploy: ${{ steps.check.outputs.result }}
-    steps:
-      - name: Evaluate trigger
-        id: check
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "result=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.event.workflow_run.conclusion }}" == "success" ]]; then
-            echo "result=true" >> $GITHUB_OUTPUT
-          else
-            echo "result=false" >> $GITHUB_OUTPUT
-            echo "Skipping: triggering workflow did not succeed"
-          fi
-
   deploy:
-    needs: check-trigger
-    if: needs.check-trigger.outputs.should-deploy == 'true'
+    if: github.ref == 'refs/heads/stage' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: deploy-stage
+      cancel-in-progress: false
+    environment: stage
+    defaults:
+      run:
+        shell: bash
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: staging  # Would require approval if environment protection rules are set
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: us-west-2
+      PULUMI_STACK: thunderbird/thunderbird-addons/stage
+      ATN_STAGE_IMAGE_DIGEST: ${{ inputs.image_digest }}
+      ATN_STAGE_WRITABLE: ${{ vars.ATN_STAGE_WRITABLE || 'false' }}
+      PREVIEW_ONLY: ${{ inputs.preview_only || vars.ATN_STAGE_PREVIEW_ONLY == 'true' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure stage deployment credentials
+        uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_STAGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: "768512802988"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - name: Install Pulumi CLI
         uses: pulumi/actions@v6
-        with:
-          command: version
 
-      - name: Install dependencies
+      - name: Install stage infrastructure dependencies
         working-directory: infra/pulumi
         run: |
           python -m venv .venv
-          source .venv/bin/activate
-          pip install -r requirements.txt
+          .venv/bin/python -m pip install -r requirements.txt
 
-      - name: Pulumi preview
+      - name: Preview and apply the stage release
         working-directory: infra/pulumi
         env:
           PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
-          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_PASSPHRASE }}
+          PULUMI_EXPERIMENTAL: "true"  # Needed for 'up --plan'.
         run: |
-          source .venv/bin/activate
-          pulumi stack select ${{ env.PULUMI_STACK }}
-          pulumi preview --diff
+          # Only release resources in the stage stack. It also owns rules in the shared VPC.
+          prefix='urn:pulumi:stage::thunderbird-addons::'
+          targets=(
+            --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-*"
+            --target "${prefix}**aws:ecs/service:Service::thunderbird-addons-stage-*"
+            --target "${prefix}**aws:appautoscaling/target:Target::thunderbird-addons-stage-*"
+            --target "${prefix}**aws:scheduler/schedule:Schedule::thunderbird-addons-stage-*"
+            --target "${prefix}**::thunderbird-addons-stage-efs*"
+          )
+          plan="$RUNNER_TEMP/stage.plan"
+          preview="$RUNNER_TEMP/stage-preview.json"
+          pulumi preview --stack "$PULUMI_STACK" "${targets[@]}" --refresh --json --save-plan "$plan" > "$preview"
+          jq -r '.steps[] | select(.op != "same") | [.op, .urn] | @tsv' "$preview"
+          # A new revision replaces its old ECS task definition. All other
+          # release resources may be created or updated in place only.
+          jq -e 'all(.steps[];
+            (.op == "same" or .op == "read" or .op == "refresh" or .op == "create" or .op == "update") or
+            ((.urn | contains("aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-")) and
+             (.op == "replace" or .op == "create-replacement" or .op == "delete-replaced")))' "$preview"
+          if [[ "$PREVIEW_ONLY" == true ]]; then exit 0; fi
 
-      - name: Pulumi up
-        if: github.event.inputs.preview_only != 'true'
-        working-directory: infra/pulumi
+          head=$(git ls-remote --exit-code origin refs/heads/stage | cut -f1)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::error::A newer stage commit superseded this release."
+            exit 1
+          fi
+          .venv/bin/python ../scripts/preflight_check.py --check broker --json |
+            jq -e '.[0] | .message, (.status == "PASS")'
+          pulumi up --stack "$PULUMI_STACK" "${targets[@]}" --refresh --plan "$plan" --skip-preview --yes
+
+      - name: Verify the running stage release
+        if: env.PREVIEW_ONLY != 'true'
         env:
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
-          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_PASSPHRASE }}
+          AMD64_DIGEST: ${{ inputs.amd64_digest }}
         run: |
-          source .venv/bin/activate
-          pulumi stack select ${{ env.PULUMI_STACK }}
-          pulumi up --yes --diff
-
-      - name: "Post-deploy: scale services to 0"
-        if: github.event.inputs.preview_only != 'true'
-        run: |
-          echo "Scaling ECS services to 0 (safety: prevents writes to shared stage DB)"
-          echo "Scale up manually after RO healthcheck validation"
-          PREFIX="thunderbird-addons-stage"
-          for svc in web worker versioncheck; do
-            CLUSTER="${PREFIX}-${svc}"
-            SERVICE="${PREFIX}-${svc}"
-            RESOURCE_ID="service/${CLUSTER}/${SERVICE}"
-
-            echo "  Suspending autoscaling for ${svc}..."
-            aws application-autoscaling register-scalable-target \
-              --service-namespace ecs \
-              --scalable-dimension ecs:service:DesiredCount \
-              --resource-id "${RESOURCE_ID}" \
-              --suspended-state '{"DynamicScalingInSuspended":true,"DynamicScalingOutSuspended":true,"ScheduledScalingSuspended":true}' \
-              --region ${{ env.AWS_REGION }} 2>/dev/null || echo "  (no autoscaling target for ${svc}, skipping)"
-
-            echo "  Scaling ${svc} to 0..."
-            aws ecs update-service \
-              --cluster "${CLUSTER}" \
-              --service "${SERVICE}" \
-              --desired-count 0 \
-              --region ${{ env.AWS_REGION }} \
-              --query 'service.[serviceName,desiredCount]' \
-              --output text
+          for service in web worker versioncheck; do
+            name="thunderbird-addons-stage-$service"
+            aws ecs wait services-stable --cluster "$name" --services "$name"
+            arns=$(aws ecs list-tasks --cluster "$name" --service-name "$name" --query taskArns --output text)
+            read -ra tasks <<< "$arns"
+            aws ecs describe-tasks --cluster "$name" --tasks "${tasks[@]}" |
+              jq -e --arg name "$service" --arg published "$ATN_STAGE_IMAGE_DIGEST" --arg amd64 "$AMD64_DIGEST" '
+                (.failures | length == 0) and (.tasks | length > 0) and
+                all(.tasks[]; any(.containers[]; .name == $name and .lastStatus == "RUNNING" and
+                  (.image | endswith("@" + $published)) and (.imageDigest == $amd64 or .imageDigest == $published)))'
           done
-
-      - name: Post-deploy summary
-        if: github.event.inputs.preview_only != 'true'
-        working-directory: infra/pulumi
-        env:
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
-          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_PASSPHRASE }}
-        run: |
-          source .venv/bin/activate
-          echo "## Deploy Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Stack: ${{ env.PULUMI_STACK }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          pulumi stack output --json | python -c "
-          import sys, json
-          outputs = json.load(sys.stdin)
-          print('| Output | Value |')
-          print('|--------|-------|')
-          for k, v in sorted(outputs.items()):
-              if isinstance(v, list):
-                  v = ', '.join(str(i) for i in v)
-              print(f'| {k} | \`{v}\` |')
-          " >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Services scaled to 0. Run RO healthcheck before scaling up" >> $GITHUB_STEP_SUMMARY
+          curl --fail --silent --show-error "https://addons-stage.thunderbird.net/__version__?commit=$GITHUB_SHA" |
+            jq -es --arg commit "$GITHUB_SHA" '.[0].commit == $commit'
