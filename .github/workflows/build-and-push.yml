@@ -171,7 +171,9 @@ jobs:
             --target "${prefix}**aws:ecs/service:Service::thunderbird-addons-stage-*"
             --target "${prefix}**aws:appautoscaling/target:Target::thunderbird-addons-stage-*"
             --target "${prefix}**aws:scheduler/schedule:Schedule::thunderbird-addons-stage-*"
-            --target "${prefix}**::thunderbird-addons-stage-efs*"
+            --target "${prefix}**aws:efs/fileSystem:FileSystem::thunderbird-addons-stage-efs"
+            --target "${prefix}**aws:efs/accessPoint:AccessPoint::thunderbird-addons-stage-efs-ap-addons"
+            --target "${prefix}**aws:efs/mountTarget:MountTarget::thunderbird-addons-stage-efs-mt-*"
           )
           plan="$RUNNER_TEMP/stage.plan"
           preview="$RUNNER_TEMP/stage-preview.json"

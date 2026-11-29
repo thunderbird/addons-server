@@ -44,9 +44,6 @@ urlpatterns = [
 
     # Downloads.
     url(r'^downloads/', include(download_patterns)),
-    url(r'^user-media/addons/(?P<attachment>_attachments/)?'
-        r'(?P<addon_id>\d+)/(?P<filename>[^/]+)$',
-        version_views.public_download),
 
     # Users
     url(r'', include('olympia.users.urls')),

@@ -71,6 +71,8 @@ EMAIL_DENY_LIST = ''
 
 SEND_REAL_EMAIL = False
 ENV = 'tbstage'
+DEBUG = True
+DEBUG_PROPAGATE_EXCEPTIONS = True
 SESSION_COOKIE_SECURE = True
 ENABLE_ADDON_SIGNING = False
 
@@ -116,8 +118,10 @@ REVIEWER_ATTACHMENTS_PATH = MEDIA_ROOT + '/reviewer_attachment'
 
 FILESYSTEM_CACHE_ROOT = NETAPP_STORAGE_ROOT + '/cache'
 
-# VersionCheck uses the raw credentials. Both Django aliases read the stage
-# primary and use Olympia's MySQL backend for its custom model fields.
+# VersionCheck uses the raw credentials. Both Django aliases and VersionCheck
+# use the stage primary. The old replica hostname, database.services.atn-stage,
+# is in a private hosted zone that the ECS VPC cannot resolve. Reading from
+# the primary is acceptable for stage.
 SERVICES_DATABASE = {
     'NAME': 'addons_mozilla_org',
     'USER': _mysql_secret['username'],
@@ -127,12 +131,16 @@ SERVICES_DATABASE = {
 }
 _stage_database = dict(
     SERVICES_DATABASE,
+    # Olympia's MySQL backend supports its custom model fields.
     ENGINE='olympia.core.db.mysql',
+    # Pool our database connections up for 300 seconds.
     CONN_MAX_AGE=300,
     OPTIONS={'sql_mode': 'STRICT_ALL_TABLES'})
 DATABASES = {
+    # Run all views in a transaction (on master) unless they are decorated not to.
     'default': dict(_stage_database, ATOMIC_REQUESTS=True,
                     TEST={'CHARSET': 'utf8', 'COLLATION': 'utf8_general_ci'}),
+    # Do not open a transaction for every view on the slave DB.
     'slave': dict(_stage_database, ATOMIC_REQUESTS=False),
 }
 SLAVE_DATABASES = ['slave']

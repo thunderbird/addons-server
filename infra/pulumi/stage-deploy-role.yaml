@@ -60,8 +60,16 @@ Resources:
                   - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:atn/stage/celery_broker-??????
               - Sid: RegisterStageRevisions
                 Effect: Allow
-                Action: [ecs:RegisterTaskDefinition, ecs:DeregisterTaskDefinition, ecs:TagResource]
+                Action: [ecs:RegisterTaskDefinition, ecs:TagResource]
                 Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-stage-*:*
+              # ECS deregistration supports neither task-definition ARNs nor resource tags.
+              - Sid: RetireReplacedTaskRevisions
+                Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
               - Sid: DeployStageServices
                 Effect: Allow
                 Action: ecs:UpdateService

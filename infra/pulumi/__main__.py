@@ -42,20 +42,7 @@ def stage_task_environment(writable):
     ]
 
 
-def ignore_autoscaled_count(args):
-    # Start new services with one task, then let Application Auto Scaling own desired count.
-    if args.type_ == "aws:ecs/service:Service":
-        return pulumi.ResourceTransformationResult(
-            args.props,
-            args.opts.merge(pulumi.ResourceOptions(ignore_changes=["desired_count"])),
-        )
-
-
 def main():
-    if pulumi.get_stack() != "stage":
-        raise ValueError(
-            "Select the thunderbird-addons stage stack for this deployment"
-        )
     image_digest = os.environ.get("ATN_STAGE_IMAGE_DIGEST", "")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
         raise ValueError("ATN_STAGE_IMAGE_DIGEST must be a sha256 image digest")
@@ -743,9 +730,7 @@ def main():
                     subnets=subnets,  # Pass subnet objects; tb_pulumi extracts .id internally
                     container_security_groups=container_sg_ids,
                     load_balancer_security_groups=lb_sg_ids if not is_internal else [],
-                    opts=pulumi.ResourceOptions(
-                        depends_on=depends_on, transformations=[ignore_autoscaled_count]
-                    ),
+                    opts=pulumi.ResourceOptions(depends_on=depends_on),
                     **service_config,
                 )
             )

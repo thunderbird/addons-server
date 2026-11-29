@@ -5,7 +5,6 @@ import six
 from django.conf import settings
 from django.core.files import temp
 from django.core.files.base import File as DjangoFile
-from django.core.files.storage import default_storage as storage
 from django.test.utils import override_settings
 from django.utils.http import urlquote
 
@@ -17,7 +16,7 @@ from pyquery import PyQuery
 from olympia import amo
 from olympia.access import acl
 from olympia.access.models import Group, GroupUser
-from olympia.addons.models import Addon, Persona
+from olympia.addons.models import Addon
 from olympia.amo.templatetags.jinja_helpers import user_media_url
 from olympia.amo.tests import TestCase, addon_factory, version_factory
 from olympia.amo.urlresolvers import reverse
@@ -213,25 +212,6 @@ class TestDownloadsBase(TestCase):
         self.assert_served_by_host(response, user_media_url('addons'), file_)
 
 
-class TestPublicPersonaImages(TestCase):
-    fixtures = ['addons/persona']
-
-    def test_header_and_preview(self):
-        persona = Persona.objects.get(addon_id=15663)
-        for url, path in ((persona.header_url, persona.header_path),
-                          (persona.preview_url, persona.preview_path)):
-            with storage.open(path, 'wb') as image:
-                image.write(b'public image')
-            response = self.client.get(url)
-            assert response.status_code == 200
-            assert response[settings.XSENDFILE_HEADER] == path
-        path = persona._image_path('pending_header.png')
-        with storage.open(path, 'wb') as pending:
-            pending.write(b'pending image')
-        url = persona._image_url('pending_header.png')
-        assert self.client.get(url).status_code == 404
-
-
 class TestDownloadsUnlistedVersions(TestDownloadsBase):
 
     def setUp(self):
@@ -285,26 +265,6 @@ class TestDownloads(TestDownloadsBase):
         assert self.addon.status == amo.STATUS_PUBLIC
         assert self.file.status == amo.STATUS_PUBLIC
         self.assert_served_by_cdn(self.client.get(self.file_url))
-
-    def test_public_media_serves_file(self):
-        # Use the same final URL that the website and VersionCheck emit.
-        with storage.open(self.file.file_path, 'wb') as package:
-            package.write(b'stage-owned package')
-        response = self.client.get(self.client.get(self.file_url).url)
-        assert response.status_code == 200
-        assert response['Content-Type'] == 'application/x-xpinstall'
-        assert response[settings.XSENDFILE_HEADER] == self.file.file_path
-
-    def test_public_media_rejects_unlisted_package(self):
-        url = self.client.get(self.file_url).url
-        with storage.open(self.file.file_path, 'wb') as package:
-            package.write(b'unlisted package')
-        self.file.version.update(channel=amo.RELEASE_CHANNEL_UNLISTED)
-        assert self.client.get(url).status_code == 404
-
-    def test_public_media_missing_file(self):
-        url = self.client.get(self.file_url).url
-        assert self.client.get(url).status_code == 404
 
     def test_public_addon_unreviewed_file(self):
         self.file.status = amo.STATUS_AWAITING_REVIEW

@@ -34,7 +34,14 @@ The repository variable `AWS_ROLE_ARN` identifies the ECR publisher. The
 reviewers. Its `AWS_STAGE_DEPLOY_ROLE_ARN` variable identifies a separate role.
 Bootstrap that role in account `768512802988`, region `us-west-2`, from
 `stage-deploy-role.yaml`. The template identifies the three stage private
-subnets and the stage EFS mount security group.
+subnets and the stage EFS mount security group. The deploy job manages the
+filesystem, access point and mount targets. The mount security group and its
+ingress rules are provisioned with the stage network.
+
+Pulumi deregisters the previous ECS task definition after replacing it.
+AWS authorizes deregistration at the account and region level. The role can
+deregister any task definition in `us-west-2`. Registration and tagging are
+scoped to the `thunderbird-addons-stage-*` families.
 
 ```bash
 aws cloudformation deploy --region us-west-2 \
@@ -59,7 +66,8 @@ automatic deployment.
 2. Leave `ATN_STAGE_WRITABLE` unset for the first deployment. Web and worker
    mount the dedicated stage EFS at `/var/addons` and initially use
    `/tmp/storage` as their application storage root. VersionCheck uses read-only
-   credentials. Autoscaling owns capacity with a floor of one task per service.
+   credentials. The deployment sets the desired count to one task per service.
+   Application Auto Scaling can adjust capacity between deployments.
    The 16 cron schedules stay disabled.
 3. From the stage task network, run `manage ro_healthcheck --json` with the
    deployed worker image. Verify the stage database schema, cache and search

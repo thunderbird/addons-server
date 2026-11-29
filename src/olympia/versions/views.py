@@ -1,4 +1,3 @@
-import mimetypes
 import os
 import six
 
@@ -12,7 +11,7 @@ from olympia import amo
 from olympia.access import acl
 from olympia.addons.decorators import (
     addon_view_factory, owner_or_unlisted_reviewer)
-from olympia.addons.models import Addon, Persona
+from olympia.addons.models import Addon
 from olympia.amo.urlresolvers import reverse
 from olympia.amo.utils import HttpResponseSendFile, render, urlparams
 from olympia.files.models import File
@@ -22,7 +21,6 @@ from olympia.versions.models import Version
 # The version detail page redirects to the version within pagination, so we
 # need to enforce the number of versions per page.
 PER_PAGE = 30
-XPI_CONTENT_TYPE = 'application/x-xpinstall'
 addon_view = addon_view_factory(Addon.objects.valid)
 
 log = olympia.core.logger.getLogger('z.versions')
@@ -71,37 +69,6 @@ def update_info_redirect(request, version_id):
                     permanent=True)
 
 
-@non_atomic_requests
-def public_download(request, addon_id, filename, attachment=None):
-    """Serve listed packages and persona images linked by ATN and VersionCheck."""
-    enabled_addons = Addon.objects.enabled().exclude(status=amo.STATUS_DISABLED)
-    if not attachment and filename.lower().endswith(
-            ('.png', '.jpg', '.jpeg', '.gif')):
-        persona = get_object_or_404(
-            Persona, addon_id=addon_id, addon__in=enabled_addons)
-        path = persona._image_path(filename)
-        previews = (persona.preview_path, persona.thumb_path, persona.icon_path)
-        if (filename not in (persona.header, persona.footer) and
-                path not in previews):
-            raise http.Http404()
-        content_type = mimetypes.guess_type(filename)[0]
-    else:
-        file_ = get_object_or_404(
-            File.objects.select_related('version').exclude(
-                status=amo.STATUS_DISABLED),
-            filename=filename, version__addon_id=addon_id,
-            version__addon__in=enabled_addons, version__deleted=False,
-            version__channel=amo.RELEASE_CHANNEL_LISTED)
-        path = file_.file_path
-        content_type = XPI_CONTENT_TYPE
-    if not os.path.isfile(path):
-        raise http.Http404()
-    response = HttpResponseSendFile(request, path, content_type=content_type)
-    if attachment:
-        response['Content-Disposition'] = 'attachment'
-    return response
-
-
 # Should accept junk at the end for filename goodness.
 @non_atomic_requests
 def download_file(request, file_id, type=None, file_=None, addon=None):
@@ -123,7 +90,7 @@ def download_file(request, file_id, type=None, file_=None, addon=None):
                     request, addon, dev=True, ignore_disabled=True)):
             return HttpResponseSendFile(
                 request, file_.guarded_file_path,
-                content_type=XPI_CONTENT_TYPE)
+                content_type='application/x-xpinstall')
         else:
             log.info(
                 u'download file {file_id}: addon/file disabled and '
@@ -137,7 +104,7 @@ def download_file(request, file_id, type=None, file_=None, addon=None):
                     request, addon, dev=True, ignore_disabled=True)):
             return HttpResponseSendFile(
                 request, file_.file_path,
-                content_type=XPI_CONTENT_TYPE)
+                content_type='application/x-xpinstall')
         else:
             log.info(
                 u'download file {file_id}: version is unlisted and '

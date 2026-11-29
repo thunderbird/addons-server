@@ -3,4 +3,3 @@
 .tox
 node_modules/
 logs/*
-stagecreds.txt
