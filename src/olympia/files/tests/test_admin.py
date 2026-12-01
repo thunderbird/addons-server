@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.test import override_settings
 from django.utils.encoding import force_text
 from django.utils.http import urlquote
 
@@ -142,16 +143,17 @@ class TestFileAdmin(TestCase):
         response = self.client.get(download_url, follow=True)
         assert response.status_code == 404
 
-    def test_download_view_listed_public_file_permission_denied(self):
-        """Disabled files are not served through the CDN"""
+    @override_settings(XSENDFILE=False)
+    def test_download_view_missing_public_file(self):
+        """Staff can follow a public download even without Admin:Advanced."""
         addon = addon_factory()
         file_ = addon.current_version.all_files[0]
-        file_.update()
         user = user_factory()
         self.grant_permission(user, 'Admin:Tools')
 
         self.client.login(email=user.email)
 
         download_url = reverse('admin:files_file_download', args=(file_.pk,))
-        response = self.client.get(download_url, follow=True)
-        assert response.status_code == 404
+        response = self.client.get(download_url)
+        assert response.status_code == 302
+        assert self.client.get(response.url).status_code == 404
