@@ -687,6 +687,18 @@ def main():
             container["environment"].extend(
                 stage_task_environment(writable and service_name != "versioncheck")
             )
+            if not is_internal:
+                # Uvicorn trusts forwarding headers from the ALB nodes.
+                container["environment"].append(
+                    {
+                        "name": "FORWARDED_ALLOW_IPS",
+                        "value": ",".join(
+                            cidr
+                            for az in vpc_config["public_subnets"].values()
+                            for cidr in az
+                        ),
+                    }
+                )
             if fargate_app_task_role and "task_role_arn" not in task_def:
                 task_def["task_role_arn"] = fargate_app_task_role.arn
 
@@ -736,6 +748,60 @@ def main():
                     **service_config,
                 )
             )
+
+    search_config = resources.get("aws:ecs:Service", {}).get("search")
+    if search_config:
+        web = fargate_services["web"].resources
+        web_config = fargate_configs["web"]
+        web_listener = web["fargate_service_alb"].resources["listeners"]["web"]
+        web_endpoint = web_config["services"]["web"]
+        search_name = f"{project.name_prefix}-search"
+        search_tags = {**project.common_tags, "Name": search_name}
+        search_group = aws.lb.TargetGroup(
+            search_name,
+            name=search_config["target_group"],
+            vpc_id=vpc_resource.id,
+            port=web_endpoint["container_port"],
+            protocol="HTTP",
+            target_type="ip",
+            health_check=web_endpoint["health_check"],
+            tags=search_tags,
+        )
+        search_rules = [
+            aws.lb.ListenerRule(
+                f"{search_name}-{group}",
+                listener_arn=web_listener.arn,
+                conditions=[{"path_pattern": {"values": paths}}],
+                actions=[{"type": "forward", "target_group_arn": search_group.arn}],
+                tags=search_tags,
+            )
+            for group, paths in search_config["paths"].items()
+        ]
+        aws.ecs.Service(
+            search_name,
+            name=search_name,
+            cluster=web["cluster"].arn,
+            task_definition=web["task_definition"].arn,
+            desired_count=1,
+            launch_type="FARGATE",
+            health_check_grace_period_seconds=web_config[
+                "health_check_grace_period_seconds"
+            ],
+            network_configuration={
+                "subnets": [subnet.id for subnet in private_subnets],
+                "security_groups": [container_sgs["web"].resources["sg"].id],
+            },
+            load_balancers=[
+                {
+                    "target_group_arn": search_group.arn,
+                    "container_name": web_endpoint["container_name"],
+                    "container_port": web_endpoint["container_port"],
+                }
+            ],
+            tags=search_tags,
+            # ECS requires the target group to be attached to the ALB first.
+            opts=pulumi.ResourceOptions(depends_on=search_rules),
+        )
 
     # =========================================================================
     # Additional Secrets Manager access for Fargate execution roles
