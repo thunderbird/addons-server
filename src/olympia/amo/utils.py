@@ -862,8 +862,7 @@ class LocalFileStorage(FileSystemStorage):
 
     def path(self, name):
         """Actual file system path to name without any safety checks."""
-        return os.path.normpath(
-            os.path.join(force_bytes(self.location), force_bytes(name)))
+        return os.path.normpath(os.path.join(self.location, os.fsdecode(name)))
 
 
 def attach_trans_dict(model, objs):
