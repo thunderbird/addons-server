@@ -212,6 +212,82 @@ class TestDownloadsBase(TestCase):
         self.assert_served_by_host(response, user_media_url('addons'), file_)
 
 
+@override_settings(XSENDFILE=False)
+class TestMediaDownloads(TestDownloadsBase):
+    payload = b'stage-owned XPI'
+
+    def write_file(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as target:
+            target.write(self.payload)
+
+    def assert_streamed(self, response):
+        assert response.status_code == 200
+        assert response['Content-Type'] == 'application/x-xpinstall'
+        assert int(response['Content-Length']) == len(self.payload)
+        assert b''.join(response.streaming_content) == self.payload
+
+    def test_final_download_and_attachment(self):
+        self.write_file(self.file.file_path)
+        self.file.update(status=amo.STATUS_AWAITING_REVIEW)
+        for attachment in (False, True):
+            url = self.file_url if not attachment else reverse(
+                'downloads.file', args=[self.file.pk, 'attachment'])
+            redirect = self.client.get(url)
+            self.assert_served_locally(redirect, attachment=attachment)
+            response = self.client.get(redirect.url)
+            self.assert_streamed(response)
+            assert response.get('Content-Disposition') == (
+                'attachment' if attachment else None)
+
+    def test_missing_file(self):
+        redirect = self.client.get(self.file_url)
+        assert self.client.get(redirect.url).status_code == 404
+
+    def test_direct_download_respects_version_channel(self):
+        public_url = self.client.get(self.file_url).url
+        self.make_addon_unlisted(self.addon)
+        self.write_file(self.file.file_path)
+        assert self.client.get(public_url).status_code == 404
+
+    def test_guarded_file_streams_for_owner(self):
+        public_url = self.client.get(self.file_url).url
+        self.file.update(status=amo.STATUS_DISABLED)
+        self.write_file(self.file.guarded_file_path)
+        assert self.client.get(public_url).status_code == 404
+        assert self.client.get(self.file_url).status_code == 404
+        assert self.client.login(email='g@gmail.com')
+        self.assert_streamed(self.client.get(self.file_url))
+
+    def test_public_image_and_private_upload_directory(self):
+        for folder in ('previews', 'reviewer_attachment'):
+            self.write_file(os.path.join(settings.MEDIA_ROOT, folder, '123.png'))
+        public = self.client.get('/user-media/previews/123.png')
+        assert public.status_code == 200
+        assert public['Content-Type'] == 'image/png'
+        assert b''.join(public.streaming_content) == self.payload
+        assert self.client.get('/user-media/reviewer_attachment/123.png').status_code == 404
+
+
+class TestPersonaMedia(TestCase):
+    fixtures = ['addons/persona']
+
+    def test_header_visibility(self):
+        addon = Addon.objects.get(pk=15663)
+        persona = addon.persona
+        persona.header = 'header.png'
+        persona.save()
+        os.makedirs(os.path.dirname(persona.header_path), exist_ok=True)
+        with open(persona.header_path, 'wb') as target:
+            target.write(b'persona header')
+        response = self.client.get(persona.header_url)
+        assert response.status_code == 200
+        assert response['Content-Type'] == 'image/png'
+        assert b''.join(response.streaming_content) == b'persona header'
+        addon.update(status=amo.STATUS_PENDING)
+        assert self.client.get(persona.header_url).status_code == 404
+
+
 class TestDownloadsUnlistedVersions(TestDownloadsBase):
 
     def setUp(self):

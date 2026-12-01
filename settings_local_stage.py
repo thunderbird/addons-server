@@ -215,7 +215,7 @@ ADDONS_LINTER_BIN = 'node_modules/.bin/addons-linter'
 
 LESS_PREPROCESS = True
 
-XSENDFILE_HEADER = 'X-Accel-Redirect'
+XSENDFILE = False  # Uvicorn streams authorized files from EFS.
 
 GOOGLE_ANALYTICS_CREDENTIALS = {} # TODO GOOGLE ANALYTICS
 GOOGLE_ANALYTICS_CREDENTIALS['user_agent'] = None

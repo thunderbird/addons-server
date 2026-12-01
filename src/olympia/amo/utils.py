@@ -29,7 +29,7 @@ from django.core.paginator import (
     EmptyPage, InvalidPage, Paginator as DjangoPaginator)
 from django.core.validators import ValidationError, validate_slug
 from django.forms.fields import Field
-from django.http import HttpResponse
+from django.http import FileResponse, Http404, HttpResponse
 from django.template import engines, loader
 from django.utils import translation
 from django.utils.encoding import force_bytes, force_text
@@ -744,40 +744,21 @@ def get_locale_from_lang(lang):
     return Locale.parse(translation.to_locale(lang))
 
 
-class HttpResponseSendFile(HttpResponse):
-
-    def __init__(self, request, path, content=None, status=None,
-                 content_type='application/octet-stream', etag=None):
-        self.request = request
-        self.path = path
-        super(HttpResponseSendFile, self).__init__('', status=status,
-                                                   content_type=content_type)
-        header_path = self.path
-        if isinstance(header_path, six.text_type):
-            header_path = header_path.encode('utf8')
-        if settings.XSENDFILE:
-            self[settings.XSENDFILE_HEADER] = header_path
-        if etag:
-            self['ETag'] = quote_etag(etag)
-
-    def __iter__(self):
-        if settings.XSENDFILE:
-            return iter([])
-
-        chunk = 4096
-        fp = open(self.path, 'rb')
-        if 'wsgi.file_wrapper' in self.request.META:
-            return self.request.META['wsgi.file_wrapper'](fp, chunk)
-        else:
-            self['Content-Length'] = os.path.getsize(self.path)
-
-            def wrapper():
-                while True:
-                    data = fp.read(chunk)
-                    if not data:
-                        break
-                    yield data
-            return wrapper()
+def HttpResponseSendFile(request, path, content=None, status=None,
+                         content_type='application/octet-stream', etag=None):
+    if settings.XSENDFILE:
+        response = HttpResponse(status=status, content_type=content_type)
+        response[settings.XSENDFILE_HEADER] = force_bytes(path)
+    else:
+        try:
+            source = open(path, 'rb')
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            raise Http404()
+        response = FileResponse(source, status=status, content_type=content_type)
+        response['Content-Length'] = os.fstat(source.fileno()).st_size
+    if etag:
+        response['ETag'] = quote_etag(etag)
+    return response
 
 
 def cache_ns_key(namespace, increment=False):
