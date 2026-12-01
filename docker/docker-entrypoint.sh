@@ -64,9 +64,10 @@ run_manage() {
 # Web and VersionCheck both run bounded WSGI thread pools under Uvicorn.
 start_uvicorn() {
     log_info "Starting $1 on port ${PORT} with ${WEB_CONCURRENCY} workers"
+    # Keep backend connections alive beyond the stage ALBs' 60-second idle timeout.
     exec uvicorn "$1" --host 0.0.0.0 --port "${PORT}" \
         --workers "${WEB_CONCURRENCY}" --http h11 --interface asgi3 \
-        --lifespan off "${@:2}"
+        --timeout-keep-alive 65 --lifespan off "${@:2}"
 }
 
 start_web() {
