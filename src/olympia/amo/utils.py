@@ -756,6 +756,8 @@ def HttpResponseSendFile(request, path, content=None, status=None,
             raise Http404()
         response = FileResponse(source, status=status, content_type=content_type)
         response['Content-Length'] = os.fstat(source.fileno()).st_size
+    # Callers sending non-public files include reviewer tools and source downloads.
+    response['Cache-Control'] = 'private, no-store'
     if etag:
         response['ETag'] = quote_etag(etag)
     return response

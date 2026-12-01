@@ -1619,6 +1619,7 @@ CDN_HOST = ''
 # Static
 STATIC_ROOT = path('site-static')
 STATIC_URL = '/static/'
+PUBLIC_ASSET_MAX_AGE = 90 * 24 * 60 * 60
 
 STATICFILES_DIRS = (
     path('static'),

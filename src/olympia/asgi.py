@@ -11,7 +11,7 @@ from services.wsgi.asgi import adapt_wsgi
 
 static_and_web = WhiteNoise(
     django_app, root=settings.STATIC_ROOT,
-    prefix=urlsplit(settings.STATIC_URL).path, max_age=90 * 24 * 60 * 60)
+    prefix=urlsplit(settings.STATIC_URL).path, max_age=settings.PUBLIC_ASSET_MAX_AGE)
 mozilla_app = re.compile(r'^/[a-z]{2,3}(?:-[A-Z]{2,3})?/(?:firefox|android)/')
 
 

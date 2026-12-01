@@ -2,8 +2,10 @@ import os
 import six
 
 from django import http
+from django.conf import settings
 from django.db.transaction import non_atomic_requests
 from django.shortcuts import get_object_or_404, redirect
+from django.views.decorators.cache import cache_control
 from django.views.decorators.http import require_safe
 from django.views.static import serve as serve_static
 
@@ -25,6 +27,8 @@ from olympia.versions.models import Version
 # need to enforce the number of versions per page.
 PER_PAGE = 30
 addon_view = addon_view_factory(Addon.objects.valid)
+serve_public_image = cache_control(
+    public=True, max_age=settings.PUBLIC_ASSET_MAX_AGE)(serve_static)
 
 log = olympia.core.logger.getLogger('z.versions')
 
@@ -122,9 +126,14 @@ def download_file(request, file_id, type=None, file_=None, addon=None,
 
     attachment = bool(type == 'attachment')
 
-    if direct:
+    # Only the staff download view supplies a soft-deleted add-on. Its bytes
+    # are still on disk but it has no public URL to redirect to.
+    if direct or addon.is_deleted:
         response = HttpResponseSendFile(request, file_.file_path,
                                         content_type='application/x-xpinstall')
+        if direct:
+            # Recheck visibility before reusing a previously public package.
+            response['Cache-Control'] = 'no-cache'
         if attachment:
             response['Content-Disposition'] = 'attachment'
         return response
@@ -151,7 +160,7 @@ def addon_media(request, addon_id, filename, attachment=None):
                  os.path.basename(persona.icon_path))
         if filename not in names:
             raise http.Http404()
-        return serve_static(request, filename, document_root=os.path.join(
+        return serve_public_image(request, filename, document_root=os.path.join(
             user_media_path('addons'), str(addon.pk)))
 
     file_ = (File.objects.filter(filename=filename, version__addon=addon,
@@ -166,7 +175,7 @@ def addon_media(request, addon_id, filename, attachment=None):
 @require_safe
 @non_atomic_requests
 def public_image(request, folder, path):
-    return serve_static(request, path, document_root=user_media_path(folder))
+    return serve_public_image(request, path, document_root=user_media_path(folder))
 
 
 def guard():

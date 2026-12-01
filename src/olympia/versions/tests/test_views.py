@@ -237,6 +237,7 @@ class TestMediaDownloads(TestDownloadsBase):
             self.assert_served_locally(redirect, attachment=attachment)
             response = self.client.get(redirect.url)
             self.assert_streamed(response)
+            assert response['Cache-Control'] == 'no-cache'
             assert response.get('Content-Disposition') == (
                 'attachment' if attachment else None)
 
@@ -265,8 +266,11 @@ class TestMediaDownloads(TestDownloadsBase):
         public = self.client.get('/user-media/previews/123.png')
         assert public.status_code == 200
         assert public['Content-Type'] == 'image/png'
+        assert 'max-age=7776000' in public['Cache-Control']
         assert b''.join(public.streaming_content) == self.payload
-        assert self.client.get('/user-media/reviewer_attachment/123.png').status_code == 404
+        missing = self.client.get('/user-media/reviewer_attachment/123.png')
+        assert missing.status_code == 404
+        assert 'public' not in missing.get('Cache-Control', '')
 
 
 class TestPersonaMedia(TestCase):
@@ -283,6 +287,7 @@ class TestPersonaMedia(TestCase):
         response = self.client.get(persona.header_url)
         assert response.status_code == 200
         assert response['Content-Type'] == 'image/png'
+        assert 'max-age=7776000' in response['Cache-Control']
         assert b''.join(response.streaming_content) == b'persona header'
         addon.update(status=amo.STATUS_PENDING)
         assert self.client.get(persona.header_url).status_code == 404

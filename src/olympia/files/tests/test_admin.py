@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from django.conf import settings
 from django.test import override_settings
 from django.utils.encoding import force_text
@@ -157,3 +159,22 @@ class TestFileAdmin(TestCase):
         response = self.client.get(download_url)
         assert response.status_code == 302
         assert self.client.get(response.url).status_code == 404
+
+    @override_settings(XSENDFILE=False)
+    def test_download_view_soft_deleted_addon(self):
+        addon = addon_factory(file_kw={'filename': 'extension.xpi'})
+        file_ = addon.current_version.all_files[0]
+        payload = Path(file_.file_path).read_bytes()
+        public_url = self.client.get(reverse('downloads.file', args=[file_.pk])).url
+        addon.delete(send_delete_email=False)
+        assert self.client.get(public_url).status_code == 404
+
+        user = user_factory()
+        self.grant_permission(user, 'Admin:Tools')
+        self.grant_permission(user, 'Admin:Advanced')
+        self.client.login(email=user.email)
+        url = reverse('admin:files_file_download', args=[file_.pk])
+        response = self.client.get(url)
+        assert response.status_code == 200
+        assert b''.join(response.streaming_content) == payload
+        assert 'no-store' in response['Cache-Control']
