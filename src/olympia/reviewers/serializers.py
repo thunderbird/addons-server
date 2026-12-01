@@ -181,7 +181,7 @@ class FileEntriesSerializer(FileSerializer):
         commit = self._get_commit(obj)
         blob_or_tree = commit.tree[self.get_selected_file(obj)]
 
-        if blob_or_tree.type == 'blob':
+        if blob_or_tree.type_str == 'blob':
             # TODO: Test if this is actually needed, historically it was
             # because files inside a zip could have any encoding but I'm not
             # sure if git unifies this to some degree (cgrebs)

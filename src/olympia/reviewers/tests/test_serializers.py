@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import json
 import os
 from datetime import datetime
 
@@ -34,6 +35,15 @@ class TestFileEntriesSerializer(TestCase):
     def serialize(self, obj, **extra_context):
         return FileEntriesSerializer(
             instance=obj, context=extra_context).data
+
+    def test_content_for_git_blob_and_tree(self):
+        file = self.addon.current_version.current_file
+        serializer = FileEntriesSerializer(
+            instance=file, context={'file': 'extracted/manifest.json'})
+        assert json.loads(serializer.get_content(file))['manifest_version'] == 2
+
+        serializer.context['file'] = 'extracted'
+        assert serializer.get_content(file) is None
 
     @pytest.mark.xfail(reason="git storage backend is no longer used")
     def test_basic(self):

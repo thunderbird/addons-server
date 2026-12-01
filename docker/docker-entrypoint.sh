@@ -72,7 +72,7 @@ start_uvicorn() {
 
 start_web() {
     python3 manage.py update_product_details || log_warn "Failed to update product details"
-    start_uvicorn olympia.asgi:application "$@"
+    start_uvicorn olympia.asgi:application --h11-max-incomplete-event-size 32768 "$@"
 }
 
 start_versioncheck() {

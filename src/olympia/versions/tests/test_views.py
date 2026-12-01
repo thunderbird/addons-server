@@ -18,7 +18,7 @@ from olympia.access import acl
 from olympia.access.models import Group, GroupUser
 from olympia.addons.models import Addon
 from olympia.amo.templatetags.jinja_helpers import user_media_url
-from olympia.amo.tests import TestCase, addon_factory, version_factory
+from olympia.amo.tests import TestCase, addon_factory, user_factory, version_factory
 from olympia.amo.urlresolvers import reverse
 from olympia.amo.utils import urlencode, urlparams
 from olympia.files.models import File
@@ -291,6 +291,37 @@ class TestPersonaMedia(TestCase):
         assert b''.join(response.streaming_content) == b'persona header'
         addon.update(status=amo.STATUS_PENDING)
         assert self.client.get(persona.header_url).status_code == 404
+
+    def test_pending_dashboard_preview(self):
+        addon = Addon.objects.get(pk=15663)
+        addon.update(status=amo.STATUS_PENDING)
+        persona = addon.persona
+        os.makedirs(os.path.dirname(persona.preview_path), exist_ok=True)
+        with open(persona.preview_path, 'wb') as target:
+            target.write(b'pending preview')
+        assert self.client.get(persona.preview_url).status_code == 404
+
+        owner = user_factory()
+        addon.addonuser_set.create(user=owner)
+        self.client.login(email=owner.email)
+        dashboard = self.client.get(reverse('devhub.themes'))
+        icons = PyQuery(dashboard.content)('.theme-dashboard img.icon')
+        assert persona.preview_url in [icon.get('src') for icon in icons]
+
+        response = self.client.get(persona.preview_url)
+        assert response.status_code == 200
+        assert b''.join(response.streaming_content) == b'pending preview'
+        assert 'private' in response['Cache-Control']
+        assert 'no-store' in response['Cache-Control']
+
+        reviewer = user_factory()
+        self.client.login(email=reviewer.email)
+        assert self.client.get(persona.preview_url).status_code == 404
+        self.grant_permission(reviewer, 'Personas:Review')
+        response = self.client.get(persona.preview_url)
+        assert response.status_code == 200
+        assert b''.join(response.streaming_content) == b'pending preview'
+        assert 'no-store' in response['Cache-Control']
 
 
 class TestDownloadsUnlistedVersions(TestDownloadsBase):

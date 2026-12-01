@@ -29,6 +29,7 @@ PER_PAGE = 30
 addon_view = addon_view_factory(Addon.objects.valid)
 serve_public_image = cache_control(
     public=True, max_age=settings.PUBLIC_ASSET_MAX_AGE)(serve_static)
+serve_private_image = cache_control(private=True, no_store=True)(serve_static)
 
 log = olympia.core.logger.getLogger('z.versions')
 
@@ -151,7 +152,15 @@ def addon_media(request, addon_id, filename, attachment=None):
     """Final URL emitted by the download view and Thunderbird VersionCheck."""
     addon = get_object_or_404(Addon.objects, pk=addon_id)
     if addon.is_persona():
-        if not addon.is_public() or attachment:
+        if attachment:
+            raise http.Http404()
+        if addon.is_public():
+            image_view = serve_public_image
+        elif (acl.check_addon_ownership(
+                request, addon, dev=True, ignore_disabled=True) or
+                acl.check_personas_reviewer(request)):
+            image_view = serve_private_image
+        else:
             raise http.Http404()
         persona = get_object_or_404(Persona, addon=addon)
         names = (persona.header, persona.footer,
@@ -160,7 +169,7 @@ def addon_media(request, addon_id, filename, attachment=None):
                  os.path.basename(persona.icon_path))
         if filename not in names:
             raise http.Http404()
-        return serve_public_image(request, filename, document_root=os.path.join(
+        return image_view(request, filename, document_root=os.path.join(
             user_media_path('addons'), str(addon.pk)))
 
     file_ = (File.objects.filter(filename=filename, version__addon=addon,
