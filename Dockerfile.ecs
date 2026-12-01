@@ -41,7 +41,7 @@
 #   docker run -e DATABASE_URL=... addons-server:latest versioncheck
 
 FROM node:16.20.2-bullseye-slim AS node
-FROM python:3.7.17-slim-bullseye
+FROM python:3.9.23-slim-bullseye@sha256:b9e06687fbfc57f6fe563e94e4c8751e39513dde89afc120dc6f56afe5ffc761
 
 LABEL maintainer="Thunderbird Team"
 LABEL org.opencontainers.image.title="Thunderbird Add-ons Server"
