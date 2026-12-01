@@ -99,6 +99,8 @@ RUN sed -i 's|deb.debian.org/debian-security|archive.debian.org/debian-security|
         libxml2-dev \
         libxslt-dev \
         locales \
+        # /etc/mime.types for bundled web assets and uploaded public images
+        media-types \
         # MySQL command-line client
         default-mysql-client \
         # PNG optimisation for uploaded images
