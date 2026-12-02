@@ -85,10 +85,9 @@ automatic deployment.
 ### Stage Memcached cutover
 
 From the reviewed checkout in `infra/pulumi`, set `ATN_STAGE_IMAGE_DIGEST`
-to the deployed image digest. With stage operator credentials, provision the
-cache and its security group before merging. The release workflow rolls the
-application tasks on merge. Record the current version of `atn/stage/cache_host`,
-then store the single node's `host:port` there so new tasks pick it up at startup.
+to the deployed image digest and record the current version of
+`atn/stage/cache_host`. Before merging, use stage operator credentials to
+provision the cache and store the single node's `host:port` in that secret.
 
 ```bash
 export AWS_DEFAULT_REGION=us-west-2
@@ -105,8 +104,9 @@ endpoint=$(pulumi stack output memcached_endpoint --stack "$stack") &&
     --secret-id atn/stage/cache_host --secret-string "$endpoint"
 ```
 
-To roll back, restore the previous secret version to `AWSCURRENT`
-and recycle the stage web, search, worker and VersionCheck tasks.
+The release workflow rolls the application tasks on merge, and Django reads
+the new endpoint at startup. To roll back, restore the previous secret version
+to `AWSCURRENT` and recycle the stage web, search, worker and VersionCheck tasks.
 Cron reads the current endpoint on its next launch.
 
 ### First rollout
