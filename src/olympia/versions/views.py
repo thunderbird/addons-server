@@ -1,10 +1,14 @@
+import mimetypes
 import os
+import posixpath
 import six
+from urllib.parse import unquote
 
 from django import http
 from django.conf import settings
 from django.db.transaction import non_atomic_requests
 from django.shortcuts import get_object_or_404, redirect
+from django.utils._os import safe_join
 from django.views.decorators.cache import cache_control
 from django.views.decorators.http import require_safe
 from django.views.static import serve as serve_static
@@ -18,7 +22,8 @@ from olympia.addons.decorators import (
 from olympia.addons.models import Addon, Persona
 from olympia.amo.templatetags.jinja_helpers import user_media_path
 from olympia.amo.urlresolvers import reverse
-from olympia.amo.utils import HttpResponseSendFile, render, urlparams
+from olympia.amo.utils import (
+    HttpResponseSendFile, caddy_file_response, render, urlparams)
 from olympia.files.models import File
 from olympia.versions.models import Version
 
@@ -27,9 +32,27 @@ from olympia.versions.models import Version
 # need to enforce the number of versions per page.
 PER_PAGE = 30
 addon_view = addon_view_factory(Addon.objects.valid)
+
+
+def serve_image(request, path, document_root):
+    if settings.CADDY_FILE_ROOT:
+        # Resolve the same relative image path and MIME type as Django's serve().
+        relative = posixpath.normpath(unquote(path)).lstrip('/')
+        fullpath = safe_join(document_root, relative)
+        content_type, encoding = mimetypes.guess_type(fullpath)
+        response = caddy_file_response(
+            request, fullpath, content_type or 'application/octet-stream',
+            directory=document_root)
+        if response is not None:
+            if encoding:
+                response['Content-Encoding'] = encoding
+            return response
+    return serve_static(request, path, document_root=document_root)
+
+
 serve_public_image = cache_control(
-    public=True, max_age=settings.PUBLIC_ASSET_MAX_AGE)(serve_static)
-serve_private_image = cache_control(private=True, no_store=True)(serve_static)
+    public=True, max_age=settings.PUBLIC_ASSET_MAX_AGE)(serve_image)
+serve_private_image = cache_control(private=True, no_store=True)(serve_image)
 
 log = olympia.core.logger.getLogger('z.versions')
 

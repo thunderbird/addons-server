@@ -688,17 +688,39 @@ def main():
                 stage_task_environment(writable and service_name != "versioncheck")
             )
             if not is_internal:
-                # Uvicorn trusts forwarding headers from the ALB nodes.
-                container["environment"].append(
-                    {
-                        "name": "FORWARDED_ALLOW_IPS",
-                        "value": ",".join(
-                            cidr
-                            for az in vpc_config["public_subnets"].values()
-                            for cidr in az
-                        ),
-                    }
-                )
+                # The ALB reaches Caddy. Uvicorn is private to this awsvpc task.
+                listener_port = service_config["services"][service_name]["container_port"]
+                container["environment"].extend([
+                    {"name": "PORT", "value": "8001"},
+                    {"name": "ATN_CADDY_INGRESS", "value": "1"},
+                ])
+                caddy = {
+                    "image": image,
+                    "essential": True,
+                    "command": ["caddy"],
+                    "dependsOn": [{"containerName": service_name, "condition": "START"}],
+                    "portMappings": [{"containerPort": listener_port, "protocol": "tcp"}],
+                    "environment": [
+                        {"name": "PORT", "value": str(listener_port)},
+                        {"name": "ATN_SERVICE", "value": service_name},
+                        # Only web (including search) had a request deadline.
+                        {"name": "ATN_RESPONSE_HEADER_TIMEOUT",
+                         "value": "0s" if service_name == "versioncheck" else "30s"},
+                        {"name": "ATN_TRUSTED_PROXIES", "value": " ".join(
+                            cidr for az in vpc_config["public_subnets"].values() for cidr in az
+                        )},
+                    ],
+                }
+                if service_name == "web":
+                    caddy["mountPoints"] = [
+                        {**mount, "readOnly": True} for mount in container["mountPoints"]
+                    ]
+                    # During bootstrap Django reads /tmp/storage in its own container.
+                    if writable:
+                        container["environment"].append(
+                            {"name": "CADDY_FILE_ROOT", "value": "/var/addons"}
+                        )
+                task_def["container_definitions"]["caddy"] = caddy
             if fargate_app_task_role and "task_role_arn" not in task_def:
                 task_def["task_role_arn"] = fargate_app_task_role.arn
 

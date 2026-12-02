@@ -1,4 +1,5 @@
 """Adapt the ATN web application and its bundled assets for Uvicorn."""
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -18,7 +19,8 @@ mozilla_app = re.compile(r'^/[a-z]{2,3}(?:-[A-Z]{2,3})?/(?:firefox|android)/')
 def web(environ, start_response):
     scope = environ['asgi.scope']
     redirect_to = None
-    if environ.get('HTTP_X_FORWARDED_PROTO') == 'http':
+    if (os.environ.get('ATN_CADDY_INGRESS') != '1' and
+            environ.get('HTTP_X_FORWARDED_PROTO') == 'http'):
         redirect_to = settings.SITE_URL
         status = '301 Moved Permanently'
     elif mozilla_app.match(scope['path']):

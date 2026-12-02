@@ -1,46 +1,43 @@
 import logging
 import os
-import re
-from urllib.parse import parse_qsl, urlencode
+import threading
 
 from a2wsgi import WSGIMiddleware
 
-
-SEARCH_FIELDS = {'q', 'tag', 'cat', 'appver', 'atype', 'platform', 'sort',
-                 'page', 'page_size', 'type', 'app', 'lang'}
-VERSIONCHECK_FIELDS = {'reqVersion', 'id', 'version', 'appID', 'appVersion',
-                       'currentAppVersion', 'appOS', 'appABI', 'maxAppVersion',
-                       'compatMode', 'locale', 'status', 'updateType'}
-SEARCH_PATH = re.compile(r'/(?:search|autocomplete|recommendations|tag)(?:/|$)')
+from services.wsgi.access_log import filtered_target
 
 
 def filter_access_log(record):
     """Keep Uvicorn's HTTP access record, including known public query fields."""
     client, method, target, protocol, status = record.args
-    path, _, query = target.partition('?')
-    if '/users/unsubscribe/' in path:
-        prefix, endpoint, _ = path.partition('/users/unsubscribe/')
-        path = prefix + endpoint + '[redacted]'
-    elif query:
-        fields = ()
-        if path.endswith('/VersionCheck.php'):
-            fields = VERSIONCHECK_FIELDS
-        elif SEARCH_PATH.search(path):
-            fields = SEARCH_FIELDS
-        elif path.startswith('/user-media/addons/'):
-            fields = {'filehash'}
-        params = parse_qsl(query, keep_blank_values=True)
-        query = urlencode([(key, value) for key, value in params if key in fields])
-        if query:
-            path += '?' + query
-    record.args = (client, method, path, protocol, status)
+    record.args = (client, method, filtered_target(target), protocol, status)
     return True
+
+
+def with_caddy_metadata(app):
+    def application(environ, start_response):
+        # Only enabled for the loopback-only WSGI listener. Caddy overwrites
+        # the request ID before proxying and strips these private worker headers.
+        environ['atn.request_id'] = environ.get('HTTP_X_AMO_REQUEST_ID')
+
+        def start(status, headers, exc_info=None):
+            headers = headers + [
+                ('X-Atn-Worker-Pid', str(os.getpid())),
+                ('X-Atn-Worker-Tid', str(threading.get_native_id())),
+            ]
+            return start_response(status, headers, exc_info)
+
+        return app(environ, start)
+    return application
 
 
 def adapt_wsgi(app):
     # Both WSGI apps configure logging on import and disable existing loggers.
     logging.getLogger('uvicorn.error').disabled = False
-    access_log = logging.getLogger('uvicorn.access')
-    access_log.addFilter(filter_access_log)
-    access_log.disabled = False
+    if os.environ.get('ATN_CADDY_INGRESS') == '1':
+        app = with_caddy_metadata(app)
+    else:
+        access_log = logging.getLogger('uvicorn.access')
+        access_log.addFilter(filter_access_log)
+        access_log.disabled = False
     return WSGIMiddleware(app, workers=int(os.environ.get('WSGI_THREADS', 4)))

@@ -4,6 +4,7 @@
 #
 # Service modes:
 #   web          -- Run Uvicorn Django application (default)
+#   caddy        -- Run the stage HTTP ingress and file server
 #   worker       -- Run Celery worker
 #   versioncheck -- Run VersionCheck with Uvicorn
 #   scheduler    -- Run Celery beat scheduler
@@ -64,10 +65,29 @@ run_manage() {
 # Web and VersionCheck both run bounded WSGI thread pools under Uvicorn.
 start_uvicorn() {
     log_info "Starting $1 on port ${PORT} with ${WEB_CONCURRENCY} workers"
-    # Keep backend connections alive beyond the stage ALBs' 60-second idle timeout.
-    exec uvicorn "$1" --host 0.0.0.0 --port "${PORT}" \
+    local host=0.0.0.0
+    local access_log=()
+    if [[ ${ATN_CADDY_INGRESS:-} == 1 ]]; then
+        host=127.0.0.1
+        access_log=(--no-access-log)
+    fi
+    exec uvicorn "$1" --host "$host" --port "${PORT}" \
         --workers "${WEB_CONCURRENCY}" --http h11 --interface asgi3 \
-        --timeout-keep-alive 65 --lifespan off "${@:2}"
+        --timeout-keep-alive 65 --timeout-graceful-shutdown 25 \
+        --lifespan off "${access_log[@]}" "${@:2}"
+}
+
+start_caddy() {
+    # Search and web share a task definition. ECS identifies the actual service.
+    if [[ ${ATN_SERVICE:-web} == web && -n ${ECS_CONTAINER_METADATA_URI_V4:-} ]]; then
+        local service_name
+        service_name=$(curl -fsS --max-time 3 "${ECS_CONTAINER_METADATA_URI_V4}/task" |
+            python3 -c 'import json, sys; print(json.load(sys.stdin).get("ServiceName", ""))') || service_name=
+        if [[ "$service_name" == *-search ]]; then
+            export ATN_SERVICE=search
+        fi
+    fi
+    exec python3 -u -m services.wsgi.access_log caddy run --config docker/Caddyfile
 }
 
 start_web() {
@@ -115,6 +135,9 @@ main() {
         web)
             shift || true
             start_web "$@"
+            ;;
+        caddy)
+            start_caddy
             ;;
         versioncheck)
             shift || true

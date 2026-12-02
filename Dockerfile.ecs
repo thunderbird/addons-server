@@ -10,6 +10,7 @@
 #
 # Service modes (via ENTRYPOINT):
 #   web          - Django application via Uvicorn (default)
+#   caddy        - HTTP ingress and authorized file downloads
 #   worker       - Celery background workers
 #   versioncheck - Versioncheck API service
 #   scheduler    - Celery beat scheduler
@@ -41,6 +42,7 @@
 #   docker run -e DATABASE_URL=... addons-server:latest versioncheck
 
 FROM node:16.20.2-bullseye-slim AS node
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 AS caddy
 FROM python:3.9.23-slim-bullseye@sha256:b9e06687fbfc57f6fe563e94e4c8751e39513dde89afc120dc6f56afe5ffc761
 
 LABEL maintainer="Thunderbird Team"
@@ -158,6 +160,7 @@ RUN rm -f settings_local.py settings_local.pyc && \
 
 # Make entrypoint executable
 RUN chmod +x /data/olympia/docker/docker-entrypoint.sh
+COPY --from=caddy /usr/bin/caddy /usr/bin/caddy
 
 # Switch to non-root user
 USER olympia

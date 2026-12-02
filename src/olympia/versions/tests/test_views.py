@@ -245,6 +245,45 @@ class TestMediaDownloads(TestDownloadsBase):
         redirect = self.client.get(self.file_url)
         assert self.client.get(redirect.url).status_code == 404
 
+    def test_caddy_handoff_for_authorized_attachment(self):
+        self.file.update(filename='Snow ☃ #?%.xpi')
+        self.write_file(self.file.file_path)
+        url = '/user-media/addons/_attachments/{}/{}'.format(
+            self.addon.pk, urlquote(self.file.filename))
+        with self.settings(CADDY_FILE_ROOT=settings.STORAGE_ROOT):
+            for fetch in (self.client.get, self.client.head):
+                response = fetch(url)
+                assert response.status_code == 200
+                assert response['X-Accel-Redirect'] == (
+                    '/files/{}/Snow%20%E2%98%83%20%23%3F%25.xpi'.format(
+                        self.addon.pk))
+                assert response['Content-Type'] == 'application/x-xpinstall'
+                assert response['Content-Disposition'] == 'attachment'
+                assert response['Cache-Control'] == 'no-cache'
+                assert not response.has_header('ETag')
+                assert b''.join(response.streaming_content) == b''
+
+            self.file.update(status=amo.STATUS_DISABLED)
+            denied = self.client.get(url)
+            assert denied.status_code == 404
+            assert not denied.has_header('X-Accel-Redirect')
+
+    def test_caddy_public_image_and_local_file(self):
+        path = os.path.join(settings.MEDIA_ROOT, 'previews', '123.png')
+        self.write_file(path)
+        url = '/user-media/previews/123.png'
+        with self.settings(CADDY_FILE_ROOT=settings.STORAGE_ROOT):
+            image = self.client.get(url)
+            assert image['X-Accel-Redirect'] == (
+                '/shared_storage/uploads/previews/123.png')
+            assert image['Content-Type'] == 'image/png'
+            assert 'max-age=7776000' in image['Cache-Control']
+            assert not image.has_header('ETag')
+        with self.settings(CADDY_FILE_ROOT=settings.ADDONS_PATH):
+            image = self.client.get(url)
+            assert not image.has_header('X-Accel-Redirect')
+            assert b''.join(image.streaming_content) == self.payload
+
     def test_direct_download_respects_version_channel(self):
         public_url = self.client.get(self.file_url).url
         self.make_addon_unlisted(self.addon)
@@ -580,6 +619,21 @@ class TestDownloadSource(TestCase):
     def test_anonymous_should_not_be_allowed(self):
         response = self.client.get(self.url)
         assert response.status_code == 404
+
+    def test_caddy_source_handoff_for_owner(self):
+        with self.settings(
+                XSENDFILE=False, CADDY_FILE_ROOT=settings.STORAGE_ROOT):
+            denied = self.client.get(self.url)
+            assert denied.status_code == 404
+            assert not denied.has_header('X-Accel-Redirect')
+            assert self.client.login(email=self.user.email)
+            response = self.client.get(self.url)
+            relative = os.path.relpath(
+                self.version.source.path, settings.STORAGE_ROOT)
+            assert response['X-Accel-Redirect'] == '/' + urlquote(relative)
+            assert response['Content-Disposition'].startswith('attachment;')
+            assert 'no-store' in response['Cache-Control']
+            assert b''.join(response.streaming_content) == b''
 
     def test_deleted_version(self):
         self.version.delete()

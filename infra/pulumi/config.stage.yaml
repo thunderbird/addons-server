@@ -183,7 +183,7 @@ resources:
       services:
         web:
           name: atn-stage-web
-          container_name: web
+          container_name: caddy
           container_port: 8000
           listener_port: 443
           listener_proto: HTTPS
@@ -215,9 +215,6 @@ resources:
             # Entrypoint uses docker-entrypoint.sh, command specifies service mode
             command:
             - web
-            portMappings:
-            - containerPort: 8000
-              protocol: tcp
             mountPoints:
             - sourceVolume: addons-efs
               containerPath: /var/addons
@@ -290,7 +287,7 @@ resources:
       services:
         versioncheck:
           name: atn-stage-vc
-          container_name: versioncheck
+          container_name: caddy
           container_port: 8000
           listener_port: 443
           listener_proto: HTTPS
@@ -317,9 +314,6 @@ resources:
             # Uses docker-entrypoint.sh versioncheck mode
             command:
             - versioncheck
-            portMappings:
-            - containerPort: 8000
-              protocol: tcp
             environment:
             - name: DJANGO_SETTINGS_MODULE
               value: settings_local_stage

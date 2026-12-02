@@ -16,6 +16,8 @@ import string
 import subprocess
 import time
 import unicodedata
+from pathlib import Path
+from urllib.parse import quote
 
 from six.moves.urllib_parse import parse_qsl, ParseResult, unquote_to_bytes
 
@@ -29,7 +31,8 @@ from django.core.paginator import (
     EmptyPage, InvalidPage, Paginator as DjangoPaginator)
 from django.core.validators import ValidationError, validate_slug
 from django.forms.fields import Field
-from django.http import FileResponse, Http404, HttpResponse
+from django.http import (
+    FileResponse, Http404, HttpResponse, StreamingHttpResponse)
 from django.template import engines, loader
 from django.utils import translation
 from django.utils.encoding import force_bytes, force_text
@@ -744,18 +747,48 @@ def get_locale_from_lang(lang):
     return Locale.parse(translation.to_locale(lang))
 
 
+def caddy_file_response(request, path, content_type, status=None, directory=None):
+    """Hand an authorized file on the shared mount to the proxy."""
+    if (not settings.CADDY_FILE_ROOT or request.method not in ('GET', 'HEAD')
+            or status not in (None, 200)):
+        return None
+    root = Path(settings.CADDY_FILE_ROOT)
+    path = Path(os.fsdecode(path))
+    if root not in path.parents:
+        return None  # The sidecar cannot serve container-local files.
+    try:
+        resolved = path.resolve()
+        relative = resolved.relative_to(root.resolve())
+        if directory is not None:
+            resolved.relative_to(Path(directory).resolve())
+    except (ValueError, RuntimeError):
+        raise Http404()
+    if not resolved.is_file():
+        raise Http404()
+
+    # ConditionalGetMiddleware must leave validators to the proxy. A regular
+    # HttpResponse would generate the same ETag for every empty handoff body.
+    response = StreamingHttpResponse(
+        (), status=status, content_type=content_type)
+    response['X-Accel-Redirect'] = '/' + quote(relative.as_posix())
+    return response
+
+
 def HttpResponseSendFile(request, path, content=None, status=None,
                          content_type='application/octet-stream', etag=None):
     if settings.XSENDFILE:
         response = HttpResponse(status=status, content_type=content_type)
         response[settings.XSENDFILE_HEADER] = force_bytes(path)
     else:
-        try:
-            source = open(path, 'rb')
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-            raise Http404()
-        response = FileResponse(source, status=status, content_type=content_type)
-        response['Content-Length'] = os.fstat(source.fileno()).st_size
+        response = caddy_file_response(request, path, content_type, status)
+        if response is None:
+            try:
+                source = open(path, 'rb')
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                raise Http404()
+            response = FileResponse(
+                source, status=status, content_type=content_type)
+            response['Content-Length'] = os.fstat(source.fileno()).st_size
     # Callers sending non-public files include reviewer tools and source downloads.
     response['Cache-Control'] = 'private, no-store'
     if etag:

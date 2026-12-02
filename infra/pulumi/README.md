@@ -27,6 +27,27 @@ workflow run. The job uses the pushed digest for web, search, worker, VersionChe
 cron. It refreshes and previews the stage release resources, applies the saved
 plan and checks the running tasks and `/__version__` against the publication.
 
+### Web traffic and downloads
+
+The stage ALBs send web, search and VersionCheck traffic to Caddy on port
+8000. Each task runs Uvicorn on loopback port 8001 with four processes and
+four WSGI threads per process. Caddy trusts forwarding headers from the ALB
+subnets. It waits up to 30 seconds for application response headers. An
+outbound Django call needs its own timeout to release a blocked thread.
+
+In writable mode Django authorizes a download and returns an internal path
+relative to the stage EFS mount. Caddy serves the file from its read-only
+mount, preserving the attachment, content type and cache policy. The
+bootstrap deployment uses container-local storage and Django streams its
+files. A successful conditional download can therefore appear in the Caddy
+access log with upstream status 200 and final status 304. Use the
+`X-AMO-Request-ID` to correlate Caddy with application diagnostics.
+
+Both stage listeners expose HTTPS. At production cutover, preserve the
+existing VersionCheck port-80 redirect to `https://addons.thunderbird.net`
+with the original path and query on the production ALB. Production task
+sizing is a separate decision.
+
 ### Configure deployment access
 
 The repository variable `AWS_ROLE_ARN` identifies the ECR publisher. The
