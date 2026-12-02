@@ -689,7 +689,7 @@ def main():
             )
             if not is_internal:
                 # The ALB reaches Caddy. Uvicorn is private to this awsvpc task.
-                listener_port = service_config["services"][service_name][
+                container_port = service_config["services"][service_name][
                     "container_port"
                 ]
                 container["environment"].extend(
@@ -706,10 +706,10 @@ def main():
                         {"containerName": service_name, "condition": "START"}
                     ],
                     "portMappings": [
-                        {"containerPort": listener_port, "protocol": "tcp"}
+                        {"containerPort": container_port, "protocol": "tcp"}
                     ],
                     "environment": [
-                        {"name": "PORT", "value": str(listener_port)},
+                        {"name": "PORT", "value": str(container_port)},
                         {"name": "ATN_SERVICE", "value": service_name},
                         # Only web (including search) had a request deadline.
                         {

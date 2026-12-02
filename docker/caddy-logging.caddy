@@ -21,10 +21,14 @@
 		log_append transfer_error {err.message}
 		@failed_file vars atn_handler efs
 		header @failed_file {
+			Cache-Control "private, no-store"
 			-Content-Disposition
+			-Content-Encoding
 			-Content-Length
 			-Content-Range
 			-Content-Type
+			-ETag
+			-Expires
 		}
 		header X-AMO-Request-ID {atn_request_id}
 		respond "" {err.status_code}

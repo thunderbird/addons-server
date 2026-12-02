@@ -269,13 +269,14 @@ class TestMediaDownloads(TestDownloadsBase):
             assert not denied.has_header('X-Accel-Redirect')
 
     def test_caddy_public_image_and_local_file(self):
-        path = os.path.join(settings.MEDIA_ROOT, 'previews', '123.png')
+        path = os.path.join(
+            settings.MEDIA_ROOT, 'collection_icons', '1', '1234.png')
         self.write_file(path)
-        url = '/user-media/previews/123.png'
+        url = '/user-media/collection_icons/1/1234.png?m=12345'
         with self.settings(CADDY_FILE_ROOT=settings.STORAGE_ROOT):
             image = self.client.get(url)
             assert image['X-Accel-Redirect'] == (
-                '/shared_storage/uploads/previews/123.png')
+                '/shared_storage/uploads/collection_icons/1/1234.png')
             assert image['Content-Type'] == 'image/png'
             assert 'max-age=7776000' in image['Cache-Control']
             assert not image.has_header('ETag')

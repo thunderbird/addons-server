@@ -153,7 +153,8 @@ urlpatterns.append(url(
     r'^%s(?:(?P<attachment>_attachments)/)?(?P<addon_id>[0-9]+)/'
     r'(?P<filename>[^/]+)$' % addons_prefix, version_views.addon_media))
 
-for folder in ('addon_icons', 'previews', 'userpics', 'version-previews'):
+for folder in ('addon_icons', 'collection_icons', 'previews', 'userpics',
+               'version-previews'):
     image_prefix = urlsplit(user_media_url(folder)).path.lstrip('/')
     urlpatterns.append(url(r'^%s(?P<path>.+)$' % image_prefix,
                            version_views.public_image, {'folder': folder}))
