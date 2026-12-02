@@ -967,9 +967,13 @@ def main():
             **memcached_config,
         )
         node = memcached.cache_nodes[0]
-        pulumi.export(
-            "memcached_endpoint", pulumi.Output.format("{}:{}", node.address, node.port)
+        endpoint = pulumi.Output.format("{}:{}", node.address, node.port)
+        aws.secretsmanager.SecretVersion(
+            f"{name}-endpoint",
+            secret_id=f"atn/{project.stack}/cache_host",
+            secret_string=endpoint,
         )
+        pulumi.export("memcached_endpoint", endpoint)
 
     # =========================================================================
     # Amazon MQ - RabbitMQ (stage-only Celery broker)
