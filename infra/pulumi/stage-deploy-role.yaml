@@ -1,4 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
+# Operators apply this template separately so the stage release workflow cannot change its own permissions.
 Description: Bootstrap the GitHub Actions deployment role for the ATN stage stack.
 Resources:
   DeployRole:
@@ -103,13 +104,6 @@ Resources:
                   - elasticache:ModifyCacheCluster
                   - elasticache:RemoveTagsFromResource
                 Resource: !Sub arn:aws:elasticache:${AWS::Region}:${AWS::AccountId}:cluster:thunderbird-addons-stage-memcached
-              - Sid: PublishStageCacheEndpoint
-                Effect: Allow
-                Action:
-                  - secretsmanager:GetSecretValue
-                  - secretsmanager:PutSecretValue
-                  - secretsmanager:UpdateSecretVersionStage
-                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:atn/stage/cache_host-??????
               - Sid: LoadStageBrokerConfiguration
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
