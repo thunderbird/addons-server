@@ -87,7 +87,7 @@ start_caddy() {
             export ATN_SERVICE=search
         fi
     fi
-    exec python3 -u -m services.wsgi.access_log caddy run --config docker/Caddyfile
+    exec python3 -u -m services.wsgi.access_log
 }
 
 start_web() {

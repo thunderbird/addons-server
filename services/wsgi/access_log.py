@@ -124,10 +124,12 @@ def access_record(entry, service):
     return {key: value for key, value in record.items() if value is not None}
 
 
-def run_caddy(command):
+def run_caddy():
     service = os.environ.get('ATN_SERVICE', 'web')
     # Keep Caddy's raw JSON on an anonymous pipe and drain it on shutdown.
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    child = subprocess.Popen(
+        ['caddy', 'run', '--config', 'docker/Caddyfile'],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda number, frame: child.send_signal(number))
     with child:
@@ -151,4 +153,4 @@ def run_caddy(command):
 
 
 if __name__ == '__main__':
-    sys.exit(run_caddy(sys.argv[1:]))
+    sys.exit(run_caddy())

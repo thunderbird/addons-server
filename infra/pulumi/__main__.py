@@ -689,31 +689,47 @@ def main():
             )
             if not is_internal:
                 # The ALB reaches Caddy. Uvicorn is private to this awsvpc task.
-                listener_port = service_config["services"][service_name]["container_port"]
-                container["environment"].extend([
-                    {"name": "PORT", "value": "8001"},
-                    {"name": "ATN_CADDY_INGRESS", "value": "1"},
-                ])
+                listener_port = service_config["services"][service_name][
+                    "container_port"
+                ]
+                container["environment"].extend(
+                    [
+                        {"name": "PORT", "value": "8001"},
+                        {"name": "ATN_CADDY_INGRESS", "value": "1"},
+                    ]
+                )
                 caddy = {
                     "image": image,
                     "essential": True,
                     "command": ["caddy"],
-                    "dependsOn": [{"containerName": service_name, "condition": "START"}],
-                    "portMappings": [{"containerPort": listener_port, "protocol": "tcp"}],
+                    "dependsOn": [
+                        {"containerName": service_name, "condition": "START"}
+                    ],
+                    "portMappings": [
+                        {"containerPort": listener_port, "protocol": "tcp"}
+                    ],
                     "environment": [
                         {"name": "PORT", "value": str(listener_port)},
                         {"name": "ATN_SERVICE", "value": service_name},
                         # Only web (including search) had a request deadline.
-                        {"name": "ATN_RESPONSE_HEADER_TIMEOUT",
-                         "value": "0s" if service_name == "versioncheck" else "30s"},
-                        {"name": "ATN_TRUSTED_PROXIES", "value": " ".join(
-                            cidr for az in vpc_config["public_subnets"].values() for cidr in az
-                        )},
+                        {
+                            "name": "ATN_RESPONSE_HEADER_TIMEOUT",
+                            "value": "0s" if service_name == "versioncheck" else "30s",
+                        },
+                        {
+                            "name": "ATN_TRUSTED_PROXIES",
+                            "value": " ".join(
+                                cidr
+                                for az in vpc_config["public_subnets"].values()
+                                for cidr in az
+                            ),
+                        },
                     ],
                 }
                 if service_name == "web":
                     caddy["mountPoints"] = [
-                        {**mount, "readOnly": True} for mount in container["mountPoints"]
+                        {**mount, "readOnly": True}
+                        for mount in container["mountPoints"]
                     ]
                     # During bootstrap Django reads /tmp/storage in its own container.
                     if writable:

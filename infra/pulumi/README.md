@@ -32,8 +32,10 @@ plan and checks the running tasks and `/__version__` against the publication.
 The stage ALBs send web, search and VersionCheck traffic to Caddy on port
 8000. Each task runs Uvicorn on loopback port 8001 with four processes and
 four WSGI threads per process. Caddy trusts forwarding headers from the ALB
-subnets. It waits up to 30 seconds for application response headers. An
-outbound Django call needs its own timeout to release a blocked thread.
+subnets. Web and search wait up to 30 seconds for application response
+headers. VersionCheck has no proxy header deadline. An outbound Django
+call needs its own timeout to release a blocked thread. The FxA token and
+profile calls allow three seconds to connect and ten seconds between reads.
 
 In writable mode Django authorizes a download and returns an internal path
 relative to the stage EFS mount. Caddy serves the file from its read-only
