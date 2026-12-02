@@ -166,12 +166,9 @@ jobs:
         run: |
           # Only release resources in the stage stack. It also owns rules in the shared VPC.
           prefix='urn:pulumi:stage::thunderbird-addons::'
-          cache_targets=(
+          targets=(
             --target "${prefix}**aws:ec2/securityGroup:SecurityGroup::thunderbird-addons-stage-memcached"
             --target "${prefix}**aws:elasticache/cluster:Cluster::thunderbird-addons-stage-memcached"
-            --target "${prefix}**aws:secretsmanager/secretVersion:SecretVersion::thunderbird-addons-stage-memcached-endpoint"
-          )
-          release_targets=(
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-*"
             --target "${prefix}**aws:ecs/service:Service::thunderbird-addons-stage-*"
             --target "${prefix}**aws:lb/targetGroup:TargetGroup::thunderbird-addons-stage-search"
@@ -182,33 +179,26 @@ jobs:
             --target "${prefix}**aws:efs/accessPoint:AccessPoint::thunderbird-addons-stage-efs-ap-addons"
             --target "${prefix}**aws:efs/mountTarget:MountTarget::thunderbird-addons-stage-efs-mt-*"
           )
-          deploy_targets() {
-            local plan="$RUNNER_TEMP/stage.plan" preview="$RUNNER_TEMP/stage-preview.json"
-            pulumi preview --stack "$PULUMI_STACK" "$@" --refresh --json --save-plan "$plan" > "$preview"
-            jq -r '.steps[] | select(.op != "same") | [.op, .urn] | @tsv' "$preview"
-            # Only task revisions and the stage cache endpoint version may be replaced.
-            jq -e --arg endpoint "${prefix}aws:secretsmanager/secretVersion:SecretVersion::thunderbird-addons-stage-memcached-endpoint" '
-              all(.steps[];
-                (.op == "same" or .op == "read" or .op == "refresh" or .op == "create" or .op == "update") or
-                ((.urn == $endpoint or (.urn | contains("aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-"))) and
-                 (.op == "replace" or .op == "create-replacement" or .op == "delete-replaced")))' "$preview"
-            if [[ "$PREVIEW_ONLY" == true ]]; then return; fi
+          plan="$RUNNER_TEMP/stage.plan"
+          preview="$RUNNER_TEMP/stage-preview.json"
+          pulumi preview --stack "$PULUMI_STACK" "${targets[@]}" --refresh --json --save-plan "$plan" > "$preview"
+          jq -r '.steps[] | select(.op != "same") | [.op, .urn] | @tsv' "$preview"
+          # A new revision replaces its old ECS task definition. All other
+          # release resources may be created or updated in place only.
+          jq -e 'all(.steps[];
+            (.op == "same" or .op == "read" or .op == "refresh" or .op == "create" or .op == "update") or
+            ((.urn | contains("aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-")) and
+             (.op == "replace" or .op == "create-replacement" or .op == "delete-replaced")))' "$preview"
+          if [[ "$PREVIEW_ONLY" == true ]]; then exit 0; fi
 
-            local head
-            head=$(git ls-remote --exit-code origin refs/heads/stage | cut -f1)
-            if [[ "$head" != "$GITHUB_SHA" ]]; then
-              echo "::error::A newer stage commit superseded this release."
-              exit 1
-            fi
-            pulumi up --stack "$PULUMI_STACK" "$@" --refresh --plan "$plan" --skip-preview --yes
-          }
-          if [[ "$PREVIEW_ONLY" != true ]]; then
-            .venv/bin/python ../scripts/preflight_check.py --check broker --json |
-              jq -e '.[0] | .message, (.status == "PASS")'
+          head=$(git ls-remote --exit-code origin refs/heads/stage | cut -f1)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::error::A newer stage commit superseded this release."
+            exit 1
           fi
-          # Django reads cache_host at startup. Publish the node endpoint before ECS rolls.
-          deploy_targets "${cache_targets[@]}"
-          deploy_targets "${release_targets[@]}"
+          .venv/bin/python ../scripts/preflight_check.py --check broker --json |
+            jq -e '.[0] | .message, (.status == "PASS")'
+          pulumi up --stack "$PULUMI_STACK" "${targets[@]}" --refresh --plan "$plan" --skip-preview --yes
 
       - name: Verify the running stage release
         if: env.PREVIEW_ONLY != 'true'

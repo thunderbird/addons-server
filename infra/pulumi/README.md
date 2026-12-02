@@ -82,18 +82,13 @@ service-managed encryption. Set `ATN_STAGE_PREVIEW_ONLY=true` on the environment
 to run a publication through preview only. Clearing the variable restores
 automatic deployment.
 
-### Stage Memcached cutover
+### Stage Django cache
 
-Apply the updated `stage-deploy-role.yaml` with the CloudFormation command above
-before merging the first automated cache release. The stage deploy job then
-provisions the private Memcached node and its security group. Pulumi publishes
-the node's `host:port` as a version of the existing `atn/stage/cache_host`
-secret before deploying the new ECS task revisions. Web, search, worker and
-VersionCheck read the endpoint at startup. Cron reads it on its next launch.
-Preview-only releases preview both groups of resources.
-
-For rollback, restore the previous endpoint version to `AWSCURRENT` and recycle
-the four stage services. The legacy endpoint requires working VPC connectivity.
+The stage release manages a single private Memcached node and its security
+group alongside the ECS task definitions. Pulumi sets `MEMCACHE_LOCATION`
+from the node's address and port for web, worker, VersionCheck and cron.
+Search uses the web task definition. Django reads this value at startup.
+An endpoint change produces new task revisions in the same release.
 
 ### First rollout
 
