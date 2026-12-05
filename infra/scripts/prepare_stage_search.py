@@ -96,7 +96,10 @@ def stop_worker(ecs, scaling):
     # ECS can report a stable service before tasks with desired status STOPPED exit.
     paginator = ecs.get_paginator("list_tasks")
     for page in paginator.paginate(cluster=WORKER, serviceName=WORKER, desiredStatus="STOPPED"):
-        task_arns.extend(page["taskArns"])
+        if page["taskArns"]:
+            stopped_tasks = ecs.describe_tasks(cluster=WORKER, tasks=page["taskArns"])["tasks"]
+            # Completed tasks age out of ECS history and would fail the waiter.
+            task_arns.extend(task["taskArn"] for task in stopped_tasks if task["lastStatus"] != "STOPPED")
     wait_for_tasks(ecs, list(dict.fromkeys(task_arns)), 24)
     service = worker_service(ecs)
     if service["desiredCount"] or service["runningCount"] or service["pendingCount"]:
