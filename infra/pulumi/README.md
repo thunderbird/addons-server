@@ -105,12 +105,13 @@ Pulumi provisions `atn-stage-search`, a private single-node Elasticsearch 5.6
 domain with HTTPS access from the stage task security groups. Pulumi supplies
 `STAGE_SEARCH_URL` to the app tasks. The index uses one shard and zero replicas.
 
-The release workflow builds the public Thunderbird and SeaMonkey catalog from
-stage MySQL in an ECS task before updating the services. It publishes the alias
-after verifying the index count. Later releases skip initialization if the alias
-already exists. The ECS task verifies access from the stage VPC, and the release
-checks the public search API after ECS stabilizes. Stage keeps statistics
-indexing disabled.
+When the endpoint changes, the workflow pauses stage's Celery worker while an
+ECS task builds the public Thunderbird and SeaMonkey catalog and cross-app
+static themes from stage MySQL. The task verifies the index count and publishes
+the alias. The workflow starts the worker on the new endpoint so it can process
+queued changes, then updates the web and search services. Later releases verify
+the existing alias and check the public search API after ECS stabilizes. Stage
+keeps statistics indexing disabled.
 
 Apply the updated `stage-deploy-role.yaml` separately before merging the first
 dedicated search release. The permissions cover the stage domain, its security

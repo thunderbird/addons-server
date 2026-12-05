@@ -6,6 +6,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: thunderbird-addons-stage-gha-deploy
+      MaxSessionDuration: 7200
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:

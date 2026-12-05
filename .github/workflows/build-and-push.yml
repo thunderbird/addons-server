@@ -146,6 +146,7 @@ jobs:
           role-to-assume: ${{ vars.AWS_STAGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
+          role-duration-seconds: 7200
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -174,6 +175,10 @@ jobs:
             --target "${prefix}**aws:ec2/securityGroup:SecurityGroup::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:elasticsearch/domain:Domain::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-search-bootstrap"
+          )
+          worker_targets=(
+            --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-worker-taskdef"
+            --target "${prefix}**aws:ecs/service:Service::thunderbird-addons-stage-worker-service"
           )
           release_targets=(
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-*"
@@ -214,7 +219,9 @@ jobs:
           .venv/bin/python ../scripts/preflight_check.py --check broker --json |
             jq -e '.[0] | .message, (.status == "PASS")'
           apply_targets "${prepare_targets[@]}"
-          .venv/bin/python ../scripts/prepare_stage_search.py
+          export -f apply_targets
+          .venv/bin/python ../scripts/prepare_stage_search.py \
+            bash -euo pipefail -c 'apply_targets "$@"' stage-worker "${worker_targets[@]}"
           apply_targets "${release_targets[@]}"
 
       - name: Verify the running stage release
