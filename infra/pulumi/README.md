@@ -108,7 +108,9 @@ domain with HTTPS access from the stage task security groups. Pulumi supplies
 The release workflow builds the public Thunderbird and SeaMonkey catalog from
 stage MySQL in an ECS task before updating the services. It publishes the alias
 after verifying the index count. Later releases skip initialization if the alias
-already exists. Stage keeps statistics indexing disabled.
+already exists. The ECS task verifies access from the stage VPC, and the release
+checks the public search API after ECS stabilizes. Stage keeps statistics
+indexing disabled.
 
 Apply the updated `stage-deploy-role.yaml` separately before merging the first
 dedicated search release. The permissions cover the stage domain, its security
