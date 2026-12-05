@@ -2168,8 +2168,10 @@ class CompatOverride(ModelBase):
     def compat_ranges(self):
         return list(self._compat_ranges.all())
 
-    def collapsed_ranges(self):
-        """Collapse identical version ranges into one entity."""
+    def collapsed_ranges(self, applications=None):
+        """Collapse identical version ranges for the requested applications."""
+        if applications is None:
+            applications = amo.APPS_ALL
         Range = collections.namedtuple('Range', 'type min max apps')
         AppRange = collections.namedtuple('AppRange', 'app min max')
         rv = []
@@ -2177,16 +2179,15 @@ class CompatOverride(ModelBase):
         def sort_key(x):
             return (x.min_version, x.max_version, x.type)
 
-        for key, compats in sorted_groupby(self.compat_ranges, key=sort_key):
+        supported_ranges = (compat for compat in self.compat_ranges
+                            if compat.app in applications)
+        for _, compats in sorted_groupby(supported_ranges, key=sort_key):
             compats = list(compats)
             first = compats[0]
-            item = Range(first.override_type(), first.min_version,
-                         first.max_version, [])
-            for compat in compats:
-                app = AppRange(amo.APPS_ALL[compat.app],
-                               compat.min_app_version, compat.max_app_version)
-                item.apps.append(app)
-            rv.append(item)
+            apps = [AppRange(applications[compat.app], compat.min_app_version,
+                             compat.max_app_version) for compat in compats]
+            rv.append(Range(first.override_type(), first.min_version,
+                            first.max_version, apps))
         return rv
 
 
