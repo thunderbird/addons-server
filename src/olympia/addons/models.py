@@ -896,6 +896,19 @@ class Addon(OnChangeMixin, ModelBase):
             if version_match is not None:
                 app_version_int = version_int(version_match.group(1))
 
+        # Discovery loads versions with their files and app ranges in bulk.
+        prefetched_versions = getattr(self, 'prefetched_versions', None)
+        if prefetched_versions is not None:
+            for version in prefetched_versions:
+                if not version.all_files or not version.is_public():
+                    continue
+                compat = version.compatible_apps.get(app)
+                if version.is_compatible_by_default or (
+                        compat and compat.min.version_int <= app_version_int <=
+                        compat.max.version_int):
+                    return version, version.pk == self._current_version_id
+            return self.current_version, True
+
         # Select the winner before Version.transformer loads its files and
         # application ranges. Every file must be public, including on a
         # version with files for multiple platforms.
