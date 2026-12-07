@@ -245,3 +245,53 @@ task exit code and its CloudWatch log for individual backend results.
 - CloudWatch log groups with KMS encryption
 - VPC endpoints (ECR, SSM, Logs, Secrets Manager, S3)
 - Application autoscaling targets with a minimum of one task
+
+## Parallel production preview and release
+
+The `thunderbird/thunderbird-addons/prod` stack uses the existing production
+VPC, EFS and Elasticsearch. It creates private Fargate subnets, a regional NAT
+gateway, HTTPS origins, Redis, Memcached, RabbitMQ, the ECS services and their
+scheduled jobs. It adds security group rules from the new task groups to
+existing backends. The public DNS and CDN origins, live database and production
+search indexes are managed outside the stack.
+
+With the infrastructure dependencies installed, preview an immutable stage
+image digest:
+
+```bash
+export AWS_DEFAULT_REGION=us-west-2
+export ATN_PROD_IMAGE_DIGEST="sha256:<qualified-stage-image-digest>"
+pulumi preview --stack thunderbird/thunderbird-addons/prod --refresh --diff
+```
+
+The initial settings leave all ECS services at zero tasks, all schedules
+disabled, and the HTTPS security groups without inbound access. The first
+infrastructure apply uses an operator's AWS credentials. Amazon MQ credentials
+and its Secrets Manager URL are created by the stack. The release role is
+applied separately from `prod-deploy-role.yaml` by an IAM operator.
+
+Use encrypted Pulumi config for `readerDatabase` and `writerDatabase`, each
+with `host`, `port`, `username` and `password`, and for `apiKeySecret`. Use
+the existing production API-key passphrase. Setting `servicesEnabled=true`
+requires the reader credentials and passphrase. Use a migrated rehearsal
+database and a MySQL user with SELECT-only grants for read-only testing.
+`originCidrs` maps `web` and `versioncheck` to approved HTTPS source networks.
+An approved tester can use `curl --connect-to` with the exported origin hostname
+to preserve the public Host and TLS SNI during testing.
+
+The production cutover runbook controls `writable`, `workersEnabled`, and
+`schedulesEnabled`. Grant writes only after verifying the promoted database
+and the production EFS access point. Workers require writable services.
+Schedules require the workers to be enabled. With the write flag off, both
+Django aliases use the reader credentials, outbound mail is disabled, and the
+web and worker task definitions mount add-on storage read-only.
+
+Once the workflow is on the default branch, protect the GitHub
+`production` environment with a branch restriction and required reviewers
+and grant its Pulumi token access to the production stack. The **Release
+production ECS** workflow previews by default. On an approved apply it copies
+the selected digest from stage into the immutable production ECR repository,
+verifies the digest, and applies the ECS revisions and scheduler targets from
+the saved plan. It loads the last applied production configuration from
+Pulumi Cloud. Use an operator-run Pulumi preview and apply for infrastructure or
+configuration changes.

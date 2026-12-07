@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: "2010-09-09"
+# Operators apply this template separately so the production release workflow cannot change its own permissions.
+Description: GitHub Actions release role for the ATN production ECS services.
+Resources:
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: thunderbird-addons-prod-gha-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:thunderbird/addons-server:environment:production
+      Policies:
+        - PolicyName: production-ecs-release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadReleaseMetadata
+                Effect: Allow
+                Action:
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeVpcs
+                  - ecs:DescribeServices
+                  - ecs:DescribeTaskDefinition
+                  - ecs:ListTagsForResource
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Sid: ReadSearchEndpoint
+                Effect: Allow
+                Action: es:DescribeElasticsearchDomain
+                Resource: !Sub arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/amo-tb
+              - Sid: ReadQualifiedImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/atn-stage-addons-server
+              - Sid: PromoteImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/atn-prod-addons-server
+              - Sid: RegisterProductionTaskDefinition
+                Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:TagResource
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-prod-*:*
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/pulumi_stack: prod
+              - Sid: UpdateProductionServices
+                Effect: Allow
+                Action: ecs:UpdateService
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/thunderbird-addons-prod-web/thunderbird-addons-prod-web
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/thunderbird-addons-prod-web/thunderbird-addons-prod-search
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/thunderbird-addons-prod-worker/thunderbird-addons-prod-worker
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/thunderbird-addons-prod-versioncheck/thunderbird-addons-prod-versioncheck
+              - Sid: UpdateProductionSchedules
+                Effect: Allow
+                Action:
+                  - scheduler:GetSchedule
+                  - scheduler:UpdateSchedule
+                Resource: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/thunderbird-addons-prod-cron/thunderbird-addons-prod-*
+              - Sid: PassProductionTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/thunderbird-addons-prod-fargate-app-task-role
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/thunderbird-addons-prod-*-execution
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/thunderbird-addons-prod-cron-execution-role
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/thunderbird-addons-prod-cron-task-role
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: PassProductionSchedulerRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/thunderbird-addons-prod-scheduler-role
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: scheduler.amazonaws.com
