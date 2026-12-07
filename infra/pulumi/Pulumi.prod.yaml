@@ -1,4 +1,2 @@
 config:
   aws:region: us-west-2
-  thunderbird-addons:servicesEnabled: false
-  thunderbird-addons:writable: false

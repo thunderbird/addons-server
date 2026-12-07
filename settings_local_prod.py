@@ -70,7 +70,7 @@ def django_database(connection, atomic_requests):
         connection,
         ENGINE='olympia.core.db.mysql',
         CONN_MAX_AGE=300,
-        OPTIONS={'sql_mode': 'STRICT_ALL_TABLES'},
+        OPTIONS={'charset': 'utf8mb4', 'sql_mode': 'STRICT_ALL_TABLES'},
         ATOMIC_REQUESTS=atomic_requests,
     )
 
@@ -125,7 +125,7 @@ EMAIL_BACKEND = _smtp['EMAIL_BACKEND']
 EMAIL_HOST_USER = _smtp['EMAIL_HOST_USER']
 EMAIL_HOST_PASSWORD = _smtp['EMAIL_HOST_PASSWORD']
 EMAIL_USE_TLS = True
-SEND_REAL_EMAIL = not READ_ONLY
+SEND_REAL_EMAIL = True
 SERVER_EMAIL = 'thunderbird-seamonkey-ops@mozilla.com'
 NOBODY_EMAIL = 'nobody@thunderbird.net'
 ADDONS_EMAIL = f'Thunderbird Add-ons <{NOBODY_EMAIL}>'

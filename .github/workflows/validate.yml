@@ -81,7 +81,8 @@ jobs:
           python3 -c "
           import ast, sys
           for f in ['infra/pulumi/__main__.py', 'infra/pulumi/production.py',
-                    'infra/tests/smoke_test.py', 'settings_local_prod.py']:
+                    'infra/scripts/deploy_production.py', 'infra/tests/smoke_test.py',
+                    'settings_local_prod.py']:
               try:
                   ast.parse(open(f).read())
                   print(f'  [OK] {f}')

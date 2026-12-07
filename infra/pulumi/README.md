@@ -1,6 +1,7 @@
 # Thunderbird Add-ons Infra (Pulumi)
 
-ECS Fargate infrastructure for addons-server (stage environment)
+ECS Fargate infrastructure for addons-server stage and parallel production.
+GitHub Actions previews and applies infrastructure changes.
 
 ## Prerequisites
 
@@ -138,17 +139,10 @@ search and the downloaded package hash.
 
 ### Enabling scheduled jobs
 
-The 16 schedules are disabled. Before enabling jobs, correct the Scheduler
-role's cluster condition. From the reviewed stage checkout, set
-`ATN_STAGE_IMAGE_DIGEST` to the published digest. Preview and apply the
-policy with operator credentials.
-
-```bash
-stack=thunderbird/thunderbird-addons/stage
-policy='urn:pulumi:stage::thunderbird-addons::aws:iam/policy:Policy::thunderbird-addons-stage-scheduler-policy'
-pulumi preview --stack "$stack" --target "$policy"
-pulumi up --stack "$stack" --target "$policy"
-```
+The 16 schedules are disabled. Before enabling jobs, include the Scheduler
+policy in the stage workflow's deployment targets and grant the stage deploy
+role permission to update that policy. Apply the stage deploy role template
+separately.
 
 ## Scheduled Tasks
 
@@ -246,52 +240,59 @@ task exit code and its CloudWatch log for individual backend results.
 - VPC endpoints (ECR, SSM, Logs, Secrets Manager, S3)
 - Application autoscaling targets with a minimum of one task
 
-## Parallel production preview and release
+## Parallel production deployment
 
-The `thunderbird/thunderbird-addons/prod` stack uses the existing production
-VPC, EFS and Elasticsearch. It creates private Fargate subnets, a regional NAT
-gateway, HTTPS origins, Redis, Memcached, RabbitMQ, the ECS services and their
-scheduled jobs. It adds security group rules from the new task groups to
-existing backends. The public DNS and CDN origins, live database and production
-search indexes are managed outside the stack.
+The `thunderbird/thunderbird-addons/prod` stack uses the existing VPC, EFS and
+Elasticsearch. It provisions private Fargate services, HTTPS origins, Redis,
+Memcached and RabbitMQ. The public DNS and CDN origins, live database and
+production search indexes are managed outside the stack.
 
-With the infrastructure dependencies installed, preview an immutable stage
-image digest:
+### Bootstrap the deployment role
+
+Protect the `stage` branch with reviewed pull requests. Create the GitHub
+`production` environment with deployment restricted to that branch. Set its
+`PULUMI_ACCESS_TOKEN` secret to a token with update access to the production
+stack. Configure these protections before applying the role.
+
+Apply the template separately with IAM administrator credentials. GitHub
+Actions can create the bounded application runtime roles. The deployment role
+and its policies are managed by this template.
 
 ```bash
-export AWS_DEFAULT_REGION=us-west-2
-export ATN_PROD_IMAGE_DIGEST="sha256:<qualified-stage-image-digest>"
-pulumi preview --stack thunderbird/thunderbird-addons/prod --refresh --diff
+aws cloudformation deploy --region us-west-2 \
+  --stack-name thunderbird-addons-prod-gha-deploy \
+  --template-file prod-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
 
-The initial settings leave all ECS services at zero tasks, all schedules
-disabled, and the HTTPS security groups without inbound access. The first
-infrastructure apply uses an operator's AWS credentials. Amazon MQ credentials
-and its Secrets Manager URL are created by the stack. The release role is
-applied separately from `prod-deploy-role.yaml` by an IAM operator.
+### Deploy the stack and release images
 
-Use encrypted Pulumi config for `readerDatabase` and `writerDatabase`, each
-with `host`, `port`, `username` and `password`, and for `apiKeySecret`. Use
-the existing production API-key passphrase. Setting `servicesEnabled=true`
-requires the reader credentials and passphrase. Use a migrated rehearsal
-database and a MySQL user with SELECT-only grants for read-only testing.
-`originCidrs` maps `web` and `versioncheck` to approved HTTPS source networks.
-An approved tester can use `curl --connect-to` with the exported origin hostname
-to preserve the public Host and TLS SNI during testing.
+A change to the production infrastructure on `stage` runs the production job
+after that commit's stage deployment passes. The job previews and applies the
+stack automatically. The first run uses the image verified by stage,
+leaves the services at zero tasks and origins closed, and validates the
+production EFS access point with a standalone Fargate task. It checks the
+mount mode, directory access and an existing package. In writable mode, it
+also checks write permission on the relevant directories.
 
-The production cutover runbook controls `writable`, `workersEnabled`, and
-`schedulesEnabled`. Grant writes only after verifying the promoted database
-and the production EFS access point. Workers require writable services.
-Schedules require the workers to be enabled. With the write flag off, both
-Django aliases use the reader credentials, outbound mail is disabled, and the
-web and worker task definitions mount add-on storage read-only.
+Set `deployment.imageDigest` in `config.prod.yaml` to release a qualified stage
+image. The workflow promotes the digest, verifies the ECS services, updates
+and verifies cron, and records the successful digest in Parameter Store.
+Infrastructure updates reuse the recorded digest. A failed image rollout
+restores the previous service and cron revisions.
 
-Once the workflow is on the default branch, protect the GitHub
-`production` environment with a branch restriction and required reviewers
-and grant its Pulumi token access to the production stack. The **Release
-production ECS** workflow previews by default. On an approved apply it copies
-the selected digest from stage into the immutable production ECR repository,
-verifies the digest, and applies the ECS revisions and scheduler targets from
-the saved plan. It loads the last applied production configuration from
-Pulumi Cloud. Use an operator-run Pulumi preview and apply for infrastructure or
-configuration changes.
+### Rehearsal and cutover settings
+
+Set `deployment.servicesEnabled`, `deployment.writable`,
+`deployment.workersEnabled`, and `deployment.schedulesEnabled` through reviewed
+changes to `config.prod.yaml`. To start a read-only rehearsal, set
+`servicesEnabled` and use a migrated rehearsal database with a SELECT-only
+user. Store `readerDatabase` and `writerDatabase` (each with `host`, `port`,
+`username`, and `password`) and the existing production `apiKeySecret` in
+encrypted Pulumi stack config. Read-only mode uses the reader for both Django
+aliases and mounts EFS read-only.
+
+`deployment.originCidrs` maps `web` and `versioncheck` to approved HTTPS source
+networks. An approved tester can use `curl --connect-to` with the exported
+origin hostname to preserve the public Host and TLS SNI. Enable writes only
+after verifying the promoted database and EFS access. Enable workers after the
+write transition and schedules after verifying the workers.

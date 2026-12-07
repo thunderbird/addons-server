@@ -101,18 +101,27 @@ def stage_search(project, resources, vpc_resource, private_subnets, container_sg
 
 def main():
     prod = pulumi.get_stack() == "prod"
+    if not pulumi.runtime.is_dry_run() and os.environ.get("GITHUB_ACTIONS") != "true":
+        raise ValueError("Apply the stack through GitHub Actions")
     digest_variable = "ATN_PROD_IMAGE_DIGEST" if prod else "ATN_STAGE_IMAGE_DIGEST"
     image_digest = os.environ.get(digest_variable, "")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
         raise ValueError(f"{digest_variable} must be a sha256 image digest")
     config = pulumi.Config()
-    writable = config.require_bool("writable")
-    services_enabled = config.require_bool("servicesEnabled") if prod else True
-    workers_enabled = config.get_bool("workersEnabled") if prod else True
+    project = tb_pulumi.ThunderbirdPulumiProject()
+    deployment = project.config["deployment"] if prod else {}
+    writable = deployment["writable"] if prod else config.require_bool("writable")
+    services_enabled = deployment["servicesEnabled"] if prod else True
+    workers_enabled = deployment["workersEnabled"] if prod else True
+    schedules_enabled = deployment.get("schedulesEnabled", False)
     if prod and (writable and not services_enabled or workers_enabled and not writable):
         raise ValueError(
             "Production requires servicesEnabled for writes and writable for workers"
         )
+    if schedules_enabled and not workers_enabled:
+        raise ValueError("Production requires workersEnabled for schedules")
+    if prod and os.environ.get("ATN_PROD_BOOTSTRAP") == "true" and services_enabled:
+        raise ValueError("Bootstrap production with services disabled")
     settings_module = "settings_local_prod" if prod else "settings_local_stage"
 
     def task_environment(service_writable):
@@ -122,10 +131,6 @@ def main():
             {"name": "READ_ONLY", "value": "false" if service_writable else "true"},
             {"name": "NETAPP_STORAGE_ROOT", "value": "/var/addons"},
         ]
-
-    # Create a ThunderbirdPulumiProject to aggregate resources
-    # This loads config.{stack}.yaml automatically
-    project = tb_pulumi.ThunderbirdPulumiProject()
 
     # =========================================================================
     # Extended resource tags
@@ -498,7 +503,7 @@ def main():
     sg_configs = resources.get("tb:network:SecurityGroupWithRules", {})
     lb_sg_configs = sg_configs.get("load_balancers", {})
     container_sg_configs = sg_configs.get("containers", {})
-    origin_cidrs = (config.get_object("originCidrs") or {}) if prod else {}
+    origin_cidrs = deployment.get("originCidrs", {})
 
     # Build security groups for load balancers
     lb_sgs = {}
@@ -721,6 +726,7 @@ def main():
             name=f"{project.name_prefix}-fargate-app-task-role",
             description="Runtime IAM role for Fargate containers (boto3 / SDK calls)",
             assume_role_policy=app_task_assume_role,
+            permissions_boundary=production.runtime_boundary(project) if prod else None,
             tags=project.common_tags,
         )
 
@@ -1275,6 +1281,7 @@ def main():
                     *backend_rules,
                     *secret_versions,
                     *(app_policy_attachments if prod else []),
+                    *([web["execution_policy"]] if prod else []),
                 ]
             ),
         )
@@ -1383,11 +1390,12 @@ def main():
             f"{project.name_prefix}-cron-execution-role",
             name=f"{project.name_prefix}-cron-execution-role",
             assume_role_policy=task_execution_assume_role,
+            permissions_boundary=production.runtime_boundary(project) if prod else None,
             tags=project.common_tags,
         )
 
         # Attach AWS managed policy for ECS task execution
-        aws.iam.RolePolicyAttachment(
+        cron_execution_policy = aws.iam.RolePolicyAttachment(
             f"{project.name_prefix}-cron-execution-policy",
             role=cron_execution_role.name,
             policy_arn="arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
@@ -1432,6 +1440,7 @@ def main():
             f"{project.name_prefix}-cron-task-role",
             name=f"{project.name_prefix}-cron-task-role",
             assume_role_policy=task_execution_assume_role,
+            permissions_boundary=production.runtime_boundary(project) if prod else None,
             tags=project.common_tags,
         )
 
@@ -1544,6 +1553,7 @@ def main():
                     *backend_rules,
                     *secret_versions,
                     cron_logs,
+                    cron_execution_policy,
                     cron_task_secrets,
                     cron_data_policy,
                 ]
@@ -1612,6 +1622,7 @@ def main():
             f"{project.name_prefix}-scheduler-role",
             name=f"{project.name_prefix}-scheduler-role",
             assume_role_policy=scheduler_assume_role_policy,
+            permissions_boundary=production.runtime_boundary(project) if prod else None,
             tags=project.common_tags,
         )
 
@@ -1659,7 +1670,7 @@ def main():
             tags=project.common_tags,
         )
 
-        aws.iam.RolePolicyAttachment(
+        scheduler_attachment = aws.iam.RolePolicyAttachment(
             f"{project.name_prefix}-scheduler-policy-attachment",
             role=scheduler_role.name,
             policy_arn=scheduler_policy.arn,
@@ -1718,16 +1729,15 @@ def main():
                         {"containerOverrides": [{"name": "cron", "command": command}]}
                     ),
                 ),
-                state=(
-                    "ENABLED"
-                    if workers_enabled and config.get_bool("schedulesEnabled")
-                    else "DISABLED"
-                )
+                state=("ENABLED" if schedules_enabled else "DISABLED")
                 if prod
                 else task_config.get("state", "DISABLED"),
                 opts=pulumi.ResourceOptions(
                     parent=schedule_group,
-                    depends_on=[cron_task_definition, scheduler_role],
+                    depends_on=[
+                        cron_task_definition,
+                        scheduler_attachment if prod else scheduler_role,
+                    ],
                 ),
             )
 
@@ -1748,6 +1758,11 @@ def main():
         pulumi.export("private_subnet_ids", [s.id for s in private_subnets])
     if public_subnets:
         pulumi.export("public_subnet_ids", [s.id for s in public_subnets])
+    if prod:
+        pulumi.export(
+            "production_worker_security_group_id",
+            container_sgs["worker"].resources["sg"].id,
+        )
 
 
 if __name__ == "__main__":

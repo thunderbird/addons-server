@@ -1,5 +1,10 @@
 # Production Fargate deployment alongside the existing EC2 services.
 # Traffic is restricted to originCidrs and services start paused.
+deployment:
+  servicesEnabled: false
+  writable: false
+  workersEnabled: false
+  schedulesEnabled: false
 resources:
   production:
     vpc_id: vpc-441e5e22

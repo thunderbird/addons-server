@@ -12,6 +12,13 @@ SECRET_PREFIX = "atn/prod/fargate"
 DATABASE_KEYS = ("host", "port", "username", "password")
 
 
+def runtime_boundary(project):
+    return (
+        f"arn:aws:iam::{project.aws_account_id}:policy/"
+        f"{project.name_prefix}-runtime-boundary"
+    )
+
+
 def secret_resources(project, writable):
     prefix = (
         f"arn:aws:secretsmanager:{project.aws_region}:{project.aws_account_id}:secret:"
@@ -126,6 +133,17 @@ def data_access(project, role_name, role_type, config, access_point, writable):
     efs_actions = ["elasticfilesystem:ClientMount"]
     if writable:
         efs_actions.append("elasticfilesystem:ClientWrite")
+    deny_writes = (
+        []
+        if writable
+        else [
+            {
+                "Effect": "Deny",
+                "Action": "elasticfilesystem:ClientWrite",
+                "Resource": fs_arn,
+            }
+        ]
+    )
     return aws.iam.RolePolicy(
         f"{project.name_prefix}-{role_type}-data",
         role=role_name,
@@ -144,6 +162,7 @@ def data_access(project, role_name, role_type, config, access_point, writable):
                                 }
                             },
                         },
+                        *deny_writes,
                         {
                             "Effect": "Allow",
                             "Action": "s3:ListBucket",
@@ -211,6 +230,7 @@ def fargate_service(
         f"{name}-execution",
         name=f"{name}-execution",
         tags=tags,
+        permissions_boundary=runtime_boundary(project),
         assume_role_policy=json.dumps(
             {
                 "Version": "2012-10-17",
@@ -285,6 +305,7 @@ def fargate_service(
         "cluster": cluster,
         "service": service,
         "task_definition": task,
+        "execution_policy": execution_policy,
         "fargate_service_alb": alb,
     }
 
