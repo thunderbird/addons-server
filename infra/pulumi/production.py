@@ -190,7 +190,7 @@ def fargate_service(
     task_sgs,
     environment,
     dependencies,
-    autoscaled,
+    ignore_desired_count,
 ):
     """Create the service with separate ALB and ECS subnet lists."""
     tags = project.common_tags
@@ -276,6 +276,7 @@ def fargate_service(
         execution_role_arn=execution_role.arn,
         container_definitions=pulumi.Output.json_dumps(list(containers.values())),
         skip_destroy=True,
+        opts=pulumi.ResourceOptions(depends_on=[execution_policy]),
         **task_config,
     )
     service = aws.ecs.Service(
@@ -297,15 +298,14 @@ def fargate_service(
         load_balancers=load_balancers or None,
         tags=tags,
         opts=pulumi.ResourceOptions(
-            depends_on=[*dependencies, execution_policy],
-            ignore_changes=["desired_count"] if autoscaled else None,
+            depends_on=dependencies,
+            ignore_changes=["desired_count"] if ignore_desired_count else None,
         ),
     )
     return {
         "cluster": cluster,
         "service": service,
         "task_definition": task,
-        "execution_policy": execution_policy,
         "fargate_service_alb": alb,
     }
 

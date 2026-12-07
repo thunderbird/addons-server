@@ -274,6 +274,11 @@ production EFS access point with a standalone Fargate task. It checks the
 mount mode, directory access and an existing package. In writable mode, it
 also checks write permission on the relevant directories.
 
+When a service is enabled below its configured minimum, Pulumi requests that
+minimum explicitly. Subsequent deployments preserve autoscaler-managed task
+counts at or above the minimum. The workflow verifies the services are stable
+at the required capacity before it enables schedules.
+
 Set `deployment.imageDigest` in `config.prod.yaml` to release a qualified stage
 image. The workflow promotes the digest, verifies the ECS services, updates
 and verifies cron, and records the successful digest in Parameter Store.

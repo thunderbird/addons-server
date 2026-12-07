@@ -263,6 +263,25 @@ def verify_task_definition(task_definition, digest):
         raise RuntimeError(f"Unexpected image in {task_definition}")
 
 
+def services_below_minimum(minimums):
+    below_minimum = []
+    for service, minimum in minimums.items():
+        if not minimum:
+            continue
+        response = aws(
+            "ecs",
+            "describe-services",
+            "--cluster",
+            PREFIX + SERVICES[service],
+            "--services",
+            PREFIX + service,
+        )
+        (deployed,) = response["services"]
+        if deployed["desiredCount"] < minimum:
+            below_minimum.append(service)
+    return below_minimum
+
+
 def verify_services(digest, minimums):
     for service, cluster in SERVICES.items():
         cluster_name = PREFIX + cluster
@@ -277,8 +296,7 @@ def verify_services(digest, minimums):
             name,
         )
         if minimum:
-            # The ECS waiter considers a service stable at zero tasks while a
-            # newly registered scaling target is still setting its minimum.
+            # The ECS waiter also considers a service stable at zero tasks.
             deadline = time.monotonic() + 300
             while aws(*describe)["services"][0]["desiredCount"] < minimum:
                 if time.monotonic() >= deadline:
@@ -297,11 +315,10 @@ def verify_services(digest, minimums):
             name,
         )
         (deployed,) = aws(*describe)["services"]
-        if deployed["desiredCount"] < minimum or (
-            minimum == 0 and deployed["desiredCount"] != 0
-        ):
+        desired, running = deployed["desiredCount"], deployed["runningCount"]
+        if min(desired, running) < minimum or (minimum == 0 and (desired or running)):
             raise RuntimeError(
-                f"Unexpected desired count for {name}: {deployed['desiredCount']}"
+                f"Unexpected capacity for {name}: {desired} desired, {running} running"
             )
         verify_task_definition(deployed["taskDefinition"], digest)
 
@@ -429,9 +446,25 @@ def main():
     except subprocess.CalledProcessError as error:
         if released or "no previous deployment" not in error.stderr:
             raise
+
+    minimums = {service: 0 for service in SERVICES}
+    autoscaling = resources["tb:autoscale:EcsServiceAutoscaler"]
+    if deployment["servicesEnabled"]:
+        minimums.update(
+            (service, config["min_capacity"])
+            for service, config in autoscaling.items()
+            if service != "worker" or deployment["workersEnabled"]
+        )
+        minimums["search"] = resources["aws:ecs:Service"]["search"]["desired_count"]
+    # Keep this snapshot through the saved-plan apply. Enabled services below
+    # their floor get an explicit ECS desired count in the Pulumi plan.
+    os.environ["ATN_PROD_SERVICES_BELOW_MINIMUM"] = ",".join(
+        services_below_minimum({service: minimums[service] for service in autoscaling})
+    )
     if not apply:
         apply_plan("Production infrastructure preview", apply=False)
         if requested and requested != digest:
+            os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
             os.environ["ATN_PROD_IMAGE_DIGEST"] = requested
             apply_plan(
                 "Application release preview",
@@ -441,17 +474,6 @@ def main():
                 apply=False,
             )
         return
-
-    minimums = {service: 0 for service in SERVICES}
-    if deployment["servicesEnabled"]:
-        autoscaling = resources["tb:autoscale:EcsServiceAutoscaler"]
-        minimums.update(
-            web=autoscaling["web"]["min_capacity"],
-            versioncheck=autoscaling["versioncheck"]["min_capacity"],
-            search=resources["aws:ecs:Service"]["search"]["desired_count"],
-        )
-        if deployment["workersEnabled"]:
-            minimums["worker"] = autoscaling["worker"]["min_capacity"]
 
     if released and not deployment["workersEnabled"]:
         for name in resources["aws:scheduler:ScheduledTasks"]:
@@ -472,6 +494,7 @@ def main():
     if not released:
         promote(digest)
     verify_services(digest, minimums)
+    os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
     check_storage()
     apply_plan("Production schedules", "--target", SCHEDULE_TARGET)
     verify_schedules(resources, digest, deployment["schedulesEnabled"])

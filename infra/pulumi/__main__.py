@@ -1032,15 +1032,22 @@ def main():
     # Fargate Services
     # =========================================================================
     fargate_configs = resources.get("tb:fargate:FargateClusterWithLogging", {})
+    autoscaling_configs = resources.get("tb:autoscale:EcsServiceAutoscaler", {})
+    starting_services = os.environ.get("ATN_PROD_SERVICES_BELOW_MINIMUM", "").split(",")
     fargate_services = {}
 
     for service_name, service_config in fargate_configs.items():
         is_internal = service_config.get("internal", True)
         service_writable = writable and service_name != "versioncheck"
-        if prod and (
-            not services_enabled or service_name == "worker" and not workers_enabled
-        ):
-            service_config["desired_count"] = 0
+        service_enabled = services_enabled and (
+            service_name != "worker" or workers_enabled
+        )
+        scaling_config = autoscaling_configs.get(service_name)
+        if prod:
+            if not service_enabled:
+                service_config["desired_count"] = 0
+            elif scaling_config:
+                service_config["desired_count"] = scaling_config["min_capacity"]
         # Internet-facing ALBs require public subnets and tb_pulumi uses a single
         # subnet list for both ALB and tasks, so external services must land in
         # public subnets. To compensate this we'd force assign_public_ip=True so
@@ -1193,11 +1200,10 @@ def main():
                     container_sg_ids,
                     dependency_environment,
                     depends_on,
-                    autoscaled=(
-                        services_enabled
-                        and (service_name != "worker" or workers_enabled)
-                        and service_name
-                        in resources["tb:autoscale:EcsServiceAutoscaler"]
+                    ignore_desired_count=(
+                        service_enabled
+                        and scaling_config is not None
+                        and service_name not in starting_services
                     ),
                 )
             else:
@@ -1281,7 +1287,6 @@ def main():
                     *backend_rules,
                     *secret_versions,
                     *(app_policy_attachments if prod else []),
-                    *([web["execution_policy"]] if prod else []),
                 ]
             ),
         )
@@ -1338,8 +1343,6 @@ def main():
     #
     # Config-driven: each service can optionally have an "autoscaling" key in
     # config.stage.yaml. If absent, no autoscaler is created for that service
-    autoscaling_configs = resources.get("tb:autoscale:EcsServiceAutoscaler", {})
-
     for service_name, scaling_config in autoscaling_configs.items():
         if prod and (
             not services_enabled or service_name == "worker" and not workers_enabled
