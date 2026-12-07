@@ -26,11 +26,10 @@ import json
 import os
 import re
 
+import production
 import pulumi
 import pulumi_aws as aws
 import tb_pulumi
-
-import production
 import tb_pulumi.autoscale
 import tb_pulumi.elasticache
 import tb_pulumi.fargate
