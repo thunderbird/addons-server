@@ -416,6 +416,7 @@ Resources:
             Action:
               - secretsmanager:CreateSecret
               - secretsmanager:DescribeSecret
+              - secretsmanager:GetResourcePolicy
               - secretsmanager:GetSecretValue
               - secretsmanager:ListSecretVersionIds
               - secretsmanager:PutSecretValue

@@ -216,6 +216,11 @@ def apply_plan(label, *targets, apply=True, rollback=False):
                 allowed = (
                     operation in ALLOWED_OPERATIONS
                     or (
+                        operation == "import"
+                        and kind == "aws:secretsmanager/secret:Secret"
+                        and name == f"{PREFIX}celery_broker"
+                    )
+                    or (
                         operation in TASK_REPLACEMENTS
                         and kind == TASK_DEFINITION
                         and name.startswith(PREFIX)
