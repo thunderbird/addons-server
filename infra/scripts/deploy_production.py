@@ -400,7 +400,9 @@ def check_storage():
         raise
     result = aws("ecs", "describe-tasks", "--cluster", cluster, "--tasks", arn)
     (task,) = result["tasks"]
-    (container,) = task["containers"]
+    container = next(
+        (item for item in task["containers"] if item["name"] == "cron"), {}
+    )
     if container.get("exitCode") is not None:
         task_id = arn.rsplit("/", 1)[-1]
         events = aws(
