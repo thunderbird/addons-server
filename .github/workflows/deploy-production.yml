@@ -7,10 +7,6 @@ on:
         description: Digest verified by the stage deployment in this run
         type: string
         required: true
-    secrets:
-      PULUMI_ACCESS_TOKEN:
-        description: Token from the production environment
-        required: true
   workflow_dispatch:
     inputs:
       apply:
@@ -75,6 +71,15 @@ jobs:
       - name: Preview and deploy production
         working-directory: infra/pulumi
         env:
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
           PULUMI_EXPERIMENTAL: "true"
-        run: .venv/bin/python ../scripts/deploy_production.py
+        run: |
+          PULUMI_ACCESS_TOKEN="$(aws secretsmanager get-secret-value \
+            --secret-id atn/deployment/prod/pulumi_access_token \
+            --query SecretString --output text)"
+          if [[ -z "$PULUMI_ACCESS_TOKEN" || "$PULUMI_ACCESS_TOKEN" == None || "$PULUMI_ACCESS_TOKEN" =~ [[:space:]] ]]; then
+            echo "::error::The production Pulumi token secret must be a single token."
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$PULUMI_ACCESS_TOKEN"
+          export PULUMI_ACCESS_TOKEN
+          .venv/bin/python ../scripts/deploy_production.py
