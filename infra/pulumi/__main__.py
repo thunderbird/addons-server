@@ -503,7 +503,6 @@ def main():
     sg_configs = resources.get("tb:network:SecurityGroupWithRules", {})
     lb_sg_configs = sg_configs.get("load_balancers", {})
     container_sg_configs = sg_configs.get("containers", {})
-    origin_cidrs = deployment.get("originCidrs", {})
     origin_prefix_list = deployment.get("cloudFrontOriginPrefixList")
     cloudfront_sg = None
     if prod and origin_prefix_list:
@@ -530,20 +529,6 @@ def main():
             continue
         if vpc_resource:
             sg_config["vpc_id"] = vpc_resource.id
-        if prod:
-            sg_config["rules"]["ingress"] = (
-                [
-                    {
-                        "description": "HTTPS from approved production origins",
-                        "from_port": 443,
-                        "to_port": 443,
-                        "protocol": "tcp",
-                        "cidr_blocks": origin_cidrs[service],
-                    }
-                ]
-                if origin_cidrs.get(service)
-                else []
-            )
         lb_sgs[service] = tb_pulumi.network.SecurityGroupWithRules(
             name=f"{project.name_prefix}-sg-lb-{service}",
             project=project,
@@ -1073,7 +1058,7 @@ def main():
 
             # Extract SG IDs
             lb_sg_ids = [lb_sg.resources["sg"].id] if lb_sg else []
-            if cloudfront_sg is not None and lb_sg is not None:
+            if cloudfront_sg is not None and service_name == "versioncheck":
                 lb_sg_ids.append(cloudfront_sg.id)
             container_sg_ids = [container_sg.resources["sg"].id] if container_sg else []
 
@@ -1234,6 +1219,27 @@ def main():
                         **service_config,
                     ).resources
                 )
+
+    if prod:
+        web_alb = fargate_services["web"]["fargate_service_alb"]
+        aws.lb.Listener(
+            f"{project.name_prefix}-web-http-redirect",
+            load_balancer_arn=web_alb.resources["albs"]["web"].arn,
+            port=80,
+            protocol="HTTP",
+            default_actions=[
+                {
+                    "type": "redirect",
+                    "redirect": {
+                        "protocol": "HTTPS",
+                        "port": "443",
+                        "host": "addons.thunderbird.net",
+                        "status_code": "HTTP_301",
+                    },
+                }
+            ],
+            tags=project.common_tags,
+        )
 
     search_config = resources.get("aws:ecs:Service", {}).get("search")
     if search_config:

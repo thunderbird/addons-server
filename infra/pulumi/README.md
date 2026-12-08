@@ -299,10 +299,12 @@ user. Django reads these values from AWS Secrets Manager:
 The deploy job checks that the required secrets have an active version.
 Read-only mode uses the reader for both Django aliases and mounts EFS read-only.
 
-`deployment.originCidrs` maps `web` and `versioncheck` to approved HTTPS source
-networks. Both ALBs also use a dedicated security group for the CloudFront
-origin-facing prefix list. An operator on the private allowlist can preserve
-the public Host and TLS SNI with `curl --resolve` and the ALB ENI's private IP.
+The web ALB accepts public HTTP and HTTPS. The main website uses the Cloudflare
+proxy, and `reviewers.addons.thunderbird.net` connects directly through its
+DNS-only alias. HTTP redirects to the main website over HTTPS. The VersionCheck
+ALB accepts HTTPS from the CloudFront origin-facing prefix list and the cutover
+probe host. From that host, use `curl --resolve` and the ALB ENI's private IP to
+preserve the public Host and TLS SNI.
 Follow the production cutover runbook for the release sequence. Enable writes only
 after verifying the promoted database and EFS access. Enable workers after the
 write transition and schedules after verifying the workers.
