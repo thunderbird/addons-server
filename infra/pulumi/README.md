@@ -1,7 +1,9 @@
 # Thunderbird Add-ons Infra (Pulumi)
 
 ECS Fargate infrastructure for addons-server stage and parallel production.
-GitHub Actions previews and applies infrastructure changes.
+GitHub Actions previews and applies infrastructure changes. Both deployment
+jobs use the Thunderbird Pulumi Cloud organization's GitHub OIDC issuer to
+obtain short-lived credentials. Each job assumes its own AWS deployment role.
 
 ## Prerequisites
 
@@ -86,12 +88,9 @@ aws cloudformation deploy --region us-west-2 \
   --template-file stage-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
 
-The stage deploy role reads the stage-scoped Pulumi Cloud token from the AWS
-Secrets Manager path `atn/deployment/stage/pulumi_access_token`. Apply the IAM
-bootstrap above before switching the workflow to that secret. This stack uses
-Pulumi Cloud's service-managed encryption. Set `ATN_STAGE_PREVIEW_ONLY=true` on the environment
-to run a publication through preview only. Clearing the variable restores
-automatic deployment.
+The stage stack uses Pulumi Cloud's service-managed encryption. Set
+`ATN_STAGE_PREVIEW_ONLY=true` on the environment to run a publication through
+preview only. Clearing the variable restores automatic deployment.
 
 ### Stage Django cache
 
@@ -251,10 +250,7 @@ production search indexes are managed outside the stack.
 ### Bootstrap the deployment role
 
 Protect the `stage` branch with reviewed pull requests. Create the GitHub
-`production` environment with deployment restricted to that branch. Store
-a token with update access to the production Pulumi stack as the string value
-of `atn/deployment/prod/pulumi_access_token` in AWS Secrets Manager. The production
-workflow reads it using its AWS deployment role.
+`production` environment with deployment restricted to that branch.
 
 Apply the template separately with IAM administrator credentials. GitHub
 Actions can create the bounded application runtime roles. The deployment role

@@ -68,18 +68,17 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt
+      - name: Authenticate to Pulumi Cloud
+        id: pulumi-auth
+        uses: pulumi/auth-actions@273044cc19e63ea565285da8edd4e059126a0bdb # v2.1.2
+        with:
+          organization: thunderbird
+          requested-token-type: urn:pulumi:token-type:access_token:organization
+          token-expiration: 7200
+          export-environment-variables: false
       - name: Preview and deploy production
         working-directory: infra/pulumi
         env:
+          PULUMI_ACCESS_TOKEN: ${{ steps.pulumi-auth.outputs.pulumi-access-token }}
           PULUMI_EXPERIMENTAL: "true"
-        run: |
-          PULUMI_ACCESS_TOKEN="$(aws secretsmanager get-secret-value \
-            --secret-id atn/deployment/prod/pulumi_access_token \
-            --query SecretString --output text)"
-          if [[ -z "$PULUMI_ACCESS_TOKEN" || "$PULUMI_ACCESS_TOKEN" == None || "$PULUMI_ACCESS_TOKEN" =~ [[:space:]] ]]; then
-            echo "::error::The production Pulumi token secret must be a single token."
-            exit 1
-          fi
-          printf '::add-mask::%s\n' "$PULUMI_ACCESS_TOKEN"
-          export PULUMI_ACCESS_TOKEN
-          .venv/bin/python ../scripts/deploy_production.py
+        run: .venv/bin/python ../scripts/deploy_production.py
