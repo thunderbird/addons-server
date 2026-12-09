@@ -22,21 +22,15 @@ set -e
 if [ -t 1 ]; then
     RED='\033[0;31m'
     GREEN='\033[0;32m'
-    YELLOW='\033[1;33m'
     NC='\033[0m'
 else
     RED=''
     GREEN=''
-    YELLOW=''
     NC=''
 fi
 
 log_info() {
     echo -e "${GREEN}[INFO]${NC} $1"
-}
-
-log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
 }
 
 log_error() {
@@ -102,7 +96,6 @@ start_caddy() {
 
 start_web() {
     prepare_stage_storage
-    python3 manage.py update_product_details || log_warn "Failed to update product details"
     start_uvicorn olympia.asgi:application --h11-max-incomplete-event-size 32768 "$@"
 }
 
