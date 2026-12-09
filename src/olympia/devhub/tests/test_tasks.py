@@ -486,6 +486,26 @@ class TestRunAddonsLinter(ValidatorTestCase):
             assert not result['warnings'], result['warnings']
             assert not result['errors'], result['errors']
 
+
+@pytest.mark.parametrize(('filename', 'is_experiment'), [
+    ('experiment_inside_webextension.xpi', True),
+    ('webextension.xpi', False),
+])
+@mock.patch('olympia.devhub.tasks.run_addons_linter')
+def test_uncached_file_experiment_flag(run_linter, filename, is_experiment):
+    addon = addon_factory(file_kw={
+        'filename': filename, 'is_webextension': True,
+        'is_experiment': is_experiment,
+    })
+    file_ = addon.current_version.current_file
+    run_linter.return_value = json.dumps(VALIDATOR_SKELETON_RESULTS)
+    tasks.validate(file_, synchronous=True).get()
+
+    run_linter.assert_called_once_with(
+        file_.current_file_path, channel=file_.version.channel,
+        is_experiment=is_experiment)
+
+
 class TestValidateFilePath(ValidatorTestCase):
 
     def test_success(self):
