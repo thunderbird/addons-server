@@ -65,8 +65,20 @@ class ProductionReleaseTests(unittest.TestCase):
     def setUp(self):
         patches = ExitStack()
         self.addCleanup(patches.close)
-        config = Path(deploy.__file__).resolve().parents[1] / "pulumi/config.prod.yaml"
-        patches.enter_context(patch.object(deploy, "Path", return_value=config))
+        config = {
+            "deployment": {
+                "servicesEnabled": True,
+                "workersEnabled": True,
+                "writable": True,
+                "schedulesEnabled": True,
+            },
+            "resources": {
+                "tb:autoscale:EcsServiceAutoscaler": {"web": {"min_capacity": 2}},
+                "aws:ecs:Service": {"search": {"desired_count": 2}},
+            },
+        }
+        config_path = patches.enter_context(patch.object(deploy, "Path"))
+        config_path.return_value.read_text.return_value = json.dumps(config)
         patches.enter_context(
             patch.dict(
                 os.environ, {"APPLY": "true", "RELEASE_IMAGE_DIGEST": self.candidate}
