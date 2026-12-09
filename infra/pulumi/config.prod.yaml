@@ -200,6 +200,16 @@ resources:
         - /api/v4dev/addons/search/
         - /api/v4dev/addons/autocomplete/
         - /api/v4dev/addons/recommendations/
+      rule_priorities:
+        # The services hostname allowlist runs at priorities 20 and 21.
+        api-v3: 10
+        api-v4: 11
+        api-v4dev: 12
+        unprefixed: 30
+        thunderbird: 31
+        thunderbird-localized: 32
+        seamonkey: 33
+        seamonkey-localized: 34
       desired_count: 2
   tb:elasticache:ElastiCacheReplicationGroup:
     redis:
