@@ -172,6 +172,9 @@ resources:
   aws:ecs:Service:
     search:
       target_group: atn-prod-search
+      task_definition:
+        cpu: '2048'
+        memory: '4096'
       paths:
         unprefixed:
         - /search/*
