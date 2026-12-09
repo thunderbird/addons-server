@@ -268,6 +268,23 @@ aws cloudformation deploy --region us-west-2 \
   --template-file prod-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
 
+### Add-on statistics
+
+The hourly production `update-addon-daily-users` schedule imports ready S3
+handoffs, indexes the imported days and recalculates their totals. The average
+uses the writer and waits for all required days in the current 12-day window.
+Each phase is checkpointed by day and revision in EFS at
+`/var/addons/shared_storage/stats-pipeline/completed.json` so the next task can
+retry failed work. The independent 00:40 UTC `update-global-totals` job records
+point-in-time catalog counts.
+
+Before first deploying the importer, apply the IAM template above to allow
+the cron task to read `prod/atn/ready/` and `prod/atn/artifacts/`. The scheduled
+import starts with December 8, 2026, after the legacy consumer's last completed
+day. Use `manage import_addon_stats --dry-run` in the production cron task to
+verify pending files without writing to the database or checkpoint. An
+intentional correction to an earlier day can use an explicit `--first-day`.
+
 ### Deploy the stack and release images
 
 Each push to `production` builds a new image, pushes it to the existing production ECR

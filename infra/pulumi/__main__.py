@@ -1586,6 +1586,20 @@ def main():
         # ---------------------------------------------------------------------
         # Lightweight task definition for management commands
         # Command here is overridden per schedule via container overrides
+        stats_handoff_environment = (
+            [
+                {
+                    "name": "ATN_STATS_HANDOFF_BUCKET",
+                    "value": prod_config["stats_handoff"]["bucket"],
+                },
+                {
+                    "name": "ATN_STATS_HANDOFF_FIRST_DAY",
+                    "value": prod_config["stats_handoff"]["first_day"],
+                },
+            ]
+            if prod
+            else []
+        )
         cron_container_def = pulumi.Output.json_dumps(
             [
                 {
@@ -1610,6 +1624,7 @@ def main():
                         },
                         *task_environment(writable),
                         *dependency_environment,
+                        *stats_handoff_environment,
                     ],
                     "logConfiguration": {
                         "logDriver": "awslogs",

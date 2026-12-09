@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta
 
 from django.conf import settings
+from django.core.management import call_command
 from django.db import connections
 from django.db.models import Avg, F, Q, Sum
 from django.utils.encoding import force_text
@@ -34,11 +35,17 @@ task_log = olympia.core.logger.getLogger('z.task')
 
 def update_addon_average_daily_users():
     """Update add-ons ADU totals."""
+    if settings.ATN_STATS_HANDOFF_BUCKET:
+        return call_command('import_addon_stats')
+    return calculate_addon_average_daily_users()
+
+
+def calculate_addon_average_daily_users(using=None):
     if not waffle.switch_is_active('local-statistics-processing'):
         return False
 
     raise_if_reindex_in_progress('amo')
-    cursor = connections[multidb.get_slave()].cursor()
+    cursor = connections[using or multidb.get_slave()].cursor()
     q = """SELECT addon_id, AVG(`count`)
            FROM update_counts
            WHERE `date` > DATE_SUB(CURDATE(), INTERVAL 13 DAY)

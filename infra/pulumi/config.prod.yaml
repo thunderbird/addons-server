@@ -22,6 +22,10 @@ resources:
     storage_path: /addons.mozilla.org
     search_domain: amo-tb
     stats_bucket: versioncheck-athena-results
+    stats_handoff:
+      bucket: thunderbird-stats-768512802988
+      # The legacy consumer finished every date through December 7.
+      first_day: '2026-12-08'
     celery_broker_secret_arn: arn:aws:secretsmanager:us-west-2:768512802988:secret:atn/prod/fargate/celery_broker-DhNuwg
     backend_ingress:
       mysql:
@@ -446,17 +450,18 @@ resources:
       - cron
       - add_latest_appversion
       description: Add latest application versions
+    # Keep these management commands available when rolling back the ECS image.
     update-global-totals:
       schedule_expression: cron(40 0 * * ? *)
       command:
       - manage
       - cron
       - update_global_totals
-      description: Update global statistics totals
+      description: Record yesterday's point-in-time catalog totals
     update-addon-daily-users:
-      schedule_expression: cron(20 0 * * ? *)
+      schedule_expression: cron(20 * * * ? *)
       command:
       - manage
       - cron
       - update_addon_average_daily_users
-      description: Update addon average daily users
+      description: Import ready stats and refresh addon average daily users

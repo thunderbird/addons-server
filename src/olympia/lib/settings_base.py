@@ -1831,6 +1831,8 @@ FXA_SQS_AWS_WAIT_TIME = 20  # Seconds.
 
 AWS_STATS_S3_BUCKET = env('AWS_STATS_S3_BUCKET', default=None)
 AWS_STATS_S3_PREFIX = env('AWS_STATS_S3_PREFIX', default='amo_stats')
+ATN_STATS_HANDOFF_BUCKET = env('ATN_STATS_HANDOFF_BUCKET', default=None)
+ATN_STATS_HANDOFF_FIRST_DAY = env('ATN_STATS_HANDOFF_FIRST_DAY', default=None)
 
 MIGRATED_LWT_DEFAULT_OWNER_EMAIL = 'addons-team+landfill-account@mozilla.com'
 
