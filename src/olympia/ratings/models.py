@@ -1,6 +1,5 @@
 from django.core.cache import cache
 from django.db import models
-from django.db.models import Q
 from django.utils.encoding import python_2_unicode_compatible
 from django.utils.translation import gettext_lazy as _
 
@@ -30,11 +29,11 @@ class RatingQuerySet(models.QuerySet):
         longer nominated or public are ignored, as well as ratings attached to
         unlisted versions.
         """
-        return self.exclude(
-            Q(addon__isnull=True) |
-            Q(version__channel=amo.RELEASE_CHANNEL_UNLISTED) |
-            Q(ratingflag__isnull=True)).filter(
-                editorreview=True, addon__status__in=amo.VALID_ADDON_STATUSES)
+        # Start from flagged review IDs and count a review only once even
+        # when more than one user reported it.
+        return self.exclude(version__channel=amo.RELEASE_CHANNEL_UNLISTED).filter(
+            pk__in=RatingFlag.objects.values('rating_id').order_by(),
+            editorreview=True, addon__status__in=amo.VALID_ADDON_STATUSES)
 
     def delete(self, user_responsible=None, hard_delete=False):
         if hard_delete:

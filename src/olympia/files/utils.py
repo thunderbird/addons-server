@@ -858,9 +858,9 @@ class SafeZip(object):
         return self.zip_file.read(path)
 
 
-def extract_zip(source, remove=False, force_fsync=False):
+def extract_zip(source, remove=False, force_fsync=False, temp_dir=None):
     """Extracts the zip file. If remove is given, removes the source file."""
-    tempdir = tempfile.mkdtemp(dir=settings.TMP_PATH)
+    tempdir = tempfile.mkdtemp(dir=temp_dir or settings.TMP_PATH)
 
     try:
         zip_file = SafeZip(source, force_fsync=force_fsync)
@@ -1400,27 +1400,27 @@ def atomic_lock(lock_dir, lock_name, lifetime=60):
     except flufl.lock.AlreadyLockedError:
         # This process already holds the lock
         yield False
+        return
     except flufl.lock.TimeOutError:
         # Some other process holds the lock.
         # Let's break the lock if it has expired. Unfortunately
         # there's a bug in flufl.lock so let's do this manually.
         # Bug: https://gitlab.com/warsaw/flufl.lock/merge_requests/1
-        release_time = lock._releasetime
-        max_release_time = release_time + flufl.lock._lockfile.CLOCK_SLOP
-
-        if (release_time != -1 and datetime.now() > max_release_time):
-            # Break the lock and try to aquire again
+        try:
+            release_time = lock._releasetime
+            if (release_time == -1 or datetime.now() <=
+                    release_time + flufl.lock._lockfile.CLOCK_SLOP):
+                yield False
+                return
             lock._break()
             lock.lock(timeout=timedelta(seconds=0))
-            yield lock.is_locked
-        else:
-            # Already locked
+        except (flufl.lock.TimeOutError, flufl.lock.NotLockedError):
             yield False
-    else:
-        # Is usually `True` but just in case there were some weird `lifetime`
-        # values set we return the check if we really attained the lock.
-        yield lock.is_locked
+            return
 
-    if lock.is_locked:
-        log.debug('Releasing lock %s.' % lock.details[2])
-        lock.unlock()
+    try:
+        yield lock.is_locked
+    finally:
+        if lock.is_locked:
+            log.debug('Releasing lock %s.' % lock.details[2])
+            lock.unlock()

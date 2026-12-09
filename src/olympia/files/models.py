@@ -96,6 +96,8 @@ class File(OnChangeMixin, ModelBase):
 
     class Meta(ModelBase.Meta):
         db_table = 'files'
+        indexes = [models.Index(fields=['status', 'version'],
+                                name='files_status_version_idx')]
 
     def __str__(self):
         return six.text_type(self.id)

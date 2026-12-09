@@ -1534,6 +1534,7 @@ def _submit_details(request, addon, version):
                 reviewer_form.save()
             if addon.status == amo.STATUS_NULL:
                 addon.update(status=amo.STATUS_NOMINATED)
+                latest_version.schedule_review_preparation()
             signals.submission_done.send(sender=addon)
         elif not static_theme:
             reviewer_form.save()
@@ -1680,6 +1681,8 @@ def request_review(request, addon_id, addon):
         latest_version.update(nomination=None)
     if addon.has_complete_metadata():
         addon.update(status=amo.STATUS_NOMINATED)
+        if latest_version:
+            latest_version.schedule_review_preparation()
         messages.success(request, gettext('Review requested.'))
     else:
         messages.success(request, _(

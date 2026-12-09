@@ -124,6 +124,12 @@ class ViewQueue(RawSQLModel):
     waiting_time_hours = models.IntegerField()
     waiting_time_min = models.IntegerField()
 
+    from_tables = (
+        'addons',
+        'JOIN versions ON (addons.id = versions.addon_id)',
+        'JOIN files ON (files.version_id = versions.id)',
+    )
+
     def base_query(self):
         return {
             'select': OrderedDict([
@@ -157,13 +163,10 @@ class ViewQueue(RawSQLModel):
                 ('waiting_time_min',
                     'TIMESTAMPDIFF(MINUTE, MAX(versions.nomination), NOW())'),
             ]),
-            'from': [
-                'addons',
+            'from': list(self.from_tables) + [
                 """
                 LEFT JOIN addons_addonreviewerflags ON (
                     addons.id = addons_addonreviewerflags.addon_id)
-                LEFT JOIN versions ON (addons.id = versions.addon_id)
-                LEFT JOIN files ON (files.version_id = versions.id)
 
                 JOIN translations AS tr ON (
                     tr.id = addons.name
@@ -195,6 +198,14 @@ class ViewFullReviewQueue(ViewQueue):
 
 
 class ViewPendingQueue(ViewQueue):
+
+    # Start with the indexed awaiting-review files. Starting with public
+    # add-ons makes MySQL read the version history of the entire catalog.
+    from_tables = (
+        'files',
+        'STRAIGHT_JOIN versions ON (files.version_id = versions.id)',
+        'STRAIGHT_JOIN addons ON (addons.id = versions.addon_id)',
+    )
 
     def base_query(self):
         q = super(ViewPendingQueue, self).base_query()

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 from django.conf import settings
 from django.core.files.storage import default_storage as storage
+from django.db import transaction
 
 import mock
 import pytest
@@ -22,12 +23,15 @@ from olympia.amo.tests import (
 from olympia.amo.tests.test_models import BasePreviewMixin
 from olympia.amo.utils import utc_millesecs_from_epoch
 from olympia.applications.models import AppVersion
+from olympia.files.file_viewer import FileViewer
 from olympia.files.models import File
+from olympia.files.tasks import PREPARATION_TIMEOUT
 from olympia.files.tests.test_models import UploadTest
 from olympia.files.utils import parse_addon
 from olympia.lib.git import AddonGitRepository
 from olympia.reviewers.models import (
     AutoApprovalSummary, ViewFullReviewQueue, ViewPendingQueue)
+from olympia.reviewers.tasks import prepare_review_archives
 from olympia.users.models import UserProfile
 from olympia.versions.compare import version_int
 from olympia.versions.models import (
@@ -609,6 +613,39 @@ class TestVersionFromUpload(UploadTest, TestCase):
 
 class TestExtensionVersionFromUpload(TestVersionFromUpload):
     filename = 'extension.xpi'
+
+    @mock.patch('olympia.reviewers.tasks.prepare_review_archives.apply_async')
+    def test_queues_archive_preparation_after_commit(self, enqueue):
+        callbacks = transaction.get_connection().run_on_commit
+        before_upload = len(callbacks)
+        version = Version.from_upload(
+            self.upload, self.addon, [self.selected_app],
+            amo.RELEASE_CHANNEL_LISTED,
+            parsed_data=self.dummy_parsed_data)
+
+        assert not enqueue.called
+        assert storage.exists(version.all_files[0].current_file_path)
+        [(_, on_commit)] = callbacks[before_upload:]
+        on_commit()
+        enqueue.assert_called_once_with(args=(version.pk,), retry=False,
+                                        expires=15 * 60)
+
+    @mock.patch('olympia.files.tasks.prepare_file_viewer.apply_async')
+    def test_prepares_submitted_version_and_its_review_comparison(self, enqueue):
+        previous_file = self.addon.current_version.all_files[0]
+        previous_file.update(status=amo.STATUS_PUBLIC)
+        version = Version.from_upload(
+            self.upload, self.addon, [self.selected_app],
+            amo.RELEASE_CHANNEL_LISTED,
+            parsed_data=self.dummy_parsed_data)
+
+        prepare_review_archives(version.pk)
+
+        assert enqueue.call_args_list == [
+            mock.call(args=(file_.pk, FileViewer(file_).archive_key), retry=False,
+                      expires=PREPARATION_TIMEOUT)
+            for file_ in (version.all_files[0], previous_file)
+        ]
 
     def test_carry_over_old_license(self):
         version = Version.from_upload(

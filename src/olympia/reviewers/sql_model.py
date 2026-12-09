@@ -202,8 +202,10 @@ class RawSQLManager(object):
             dir = 'ASC'
             field = spec
         clone = self._clone()
-        clone.base_query['order_by'].append('%s %s' %
-                                            (clone._resolve_alias(field), dir))
+        # Order grouped rows by the selected value, including computed fields.
+        if field in clone.base_query['select']:
+            field = '`%s`' % field
+        clone.base_query['order_by'].append('%s %s' % (field, dir))
         return clone
 
     def as_sql(self):

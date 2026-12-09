@@ -1,16 +1,19 @@
 import codecs
+import hashlib
+import json
 import mimetypes
 import os
 import stat
 import shutil
+import tempfile
 
 from collections import OrderedDict
-from datetime import datetime
+from datetime import timedelta
 
 from django.conf import settings
 from django.core.files.storage import default_storage as storage
 from django.template.defaultfilters import filesizeformat
-from django.utils.encoding import force_text
+from django.utils.encoding import force_bytes, force_text
 from django.utils.translation import gettext
 
 import olympia.core.logger
@@ -18,9 +21,9 @@ import olympia.core.logger
 from olympia import amo
 from olympia.amo.urlresolvers import reverse
 from olympia.amo.utils import rm_local_tmp_dir
-from olympia.lib.cache import cache_get_or_set, Message
+from olympia.lib.cache import Message
 from olympia.files.utils import (
-    atomic_lock, extract_xpi, get_all_files, get_sha256)
+    atomic_lock, extract_zip, get_all_files, get_sha256)
 
 task_log = olympia.core.logger.getLogger('z.task')
 
@@ -29,17 +32,19 @@ denied_extensions = (
     'dll', 'exe', 'dylib', 'so', 'class', 'swf')
 
 denied_magic_numbers = (
-    (0x4d, 0x5a),  # EXE/DLL
-    (0x5a, 0x4d),  # Alternative for EXE/DLL
-    (0x7f, 0x45, 0x4c, 0x46),  # UNIX elf
-    (0xca, 0xfe, 0xba, 0xbe),  # Java + Mach-O (dylib)
-    (0xca, 0xfe, 0xd0, 0x0d),  # Java (packed)
-    (0xfe, 0xed, 0xfa, 0xce),  # Mach-O
-    (0x46, 0x57, 0x53),  # Uncompressed SWF
-    (0x43, 0x57, 0x53),  # ZLIB compressed SWF
+    b'MZ',  # EXE/DLL
+    b'ZM',  # Alternative for EXE/DLL
+    b'\x7fELF',  # UNIX ELF
+    b'\xca\xfe\xba\xbe',  # Java + Mach-O (dylib)
+    b'\xca\xfe\xd0\x0d',  # Java (packed)
+    b'\xfe\xed\xfa\xce',  # Mach-O
+    b'FWS',  # Uncompressed SWF
+    b'CWS',  # ZLIB compressed SWF
 )
 
-LOCKED_LIFETIME = 60 * 5
+# Leave time for flufl.lock's 10-second clock allowance before task expiry.
+ARCHIVE_LOCK_LIFETIME = 280
+EXTRACTED_ARCHIVE_LIFETIME = timedelta(days=7)
 
 SYNTAX_HIGHLIGHTER_ALIAS_MAPPING = {
     'xul': 'xml',
@@ -57,31 +62,13 @@ SYNTAX_HIGHLIGHTER_SUPPORTED_LANGUAGES = frozenset([
 ])
 
 
-def extract_file(viewer, **kw):
-    # This message is for end users so they'll see a nice error.
-    msg = Message('file-viewer:%s' % viewer)
-    msg.delete()
-    task_log.debug('Unzipping %s for file viewer.' % viewer)
+def extracted_archive_root():
+    return os.path.join(settings.TMP_PATH, 'reviewer_archives')
 
-    try:
-        lock_attained = viewer.extract()
 
-        if not lock_attained:
-            info_msg = gettext(
-                'File viewer is locked, extraction for %s could be '
-                'in progress. Please try again in approximately 5 minutes.'
-                % viewer)
-            msg.save(info_msg)
-    except Exception as exc:
-        error_msg = gettext('There was an error accessing file %s.') % viewer
-
-        if settings.DEBUG:
-            msg.save(error_msg + ' ' + exc)
-        else:
-            msg.save(error_msg)
-        task_log.error('Error unzipping: %s' % exc)
-
-    return msg
+def archive_lock(file_id):
+    return atomic_lock(settings.TMP_PATH, 'file-viewer-%s' % file_id,
+                       lifetime=ARCHIVE_LOCK_LIFETIME)
 
 
 class FileViewer(object):
@@ -95,18 +82,16 @@ class FileViewer(object):
         self.file = file_obj
         self.addon = self.file.version.addon
         self.src = file_obj.current_file_path
-        self.base_tmp_path = os.path.join(settings.TMP_PATH, 'file_viewer')
-        self.dest = os.path.join(
-            self.base_tmp_path,
-            datetime.now().strftime('%m%d'),
-            str(file_obj.pk))
+        # A replacement or signed archive can change bytes under the same ID.
+        digest = hashlib.sha256(force_bytes(file_obj.hash or '')).hexdigest()
+        self.archive_key = '{}-{}'.format(file_obj.pk, digest)
+        self.cache_dir = os.path.join(extracted_archive_root(), self.archive_key)
+        self.dest = os.path.join(self.cache_dir, 'contents')
+        self.index_path = os.path.join(self.cache_dir, 'index.json')
         self._files, self.selected = None, None
 
     def __str__(self):
         return str(self.file.id)
-
-    def _cache_key(self):
-        return 'file-viewer:{0}'.format(self.file.id)
 
     def extract(self):
         """
@@ -116,48 +101,96 @@ class FileViewer(object):
         :returns: `True` if successfully extracted,
                   `False` in case of an existing lock.
         """
-        lock = atomic_lock(
-            settings.TMP_PATH, 'file-viewer-%s' % self.file.pk,
-            lifetime=LOCKED_LIFETIME)
-
-        with lock as lock_attained:
+        with archive_lock(self.file.pk) as lock_attained:
             if lock_attained:
                 if self.is_extracted():
-                    # Be vigilent with existing files. It's better to delete
-                    # and re-extract than to trust whatever we have
-                    # lying around.
                     task_log.warning(
                         'cleaning up %s as there were files lying around'
                         % self.dest)
                     self.cleanup()
 
-                try:
-                    os.makedirs(self.dest)
-                except OSError as err:
-                    task_log.error(
-                        'Error (%s) creating directories %s'
-                        % (err, self.dest))
-                    raise
-
-                if self.is_search_engine() and self.src.endswith('.xml'):
-                    shutil.copyfileobj(
-                        storage.open(self.src, 'rb'),
-                        open(
-                            os.path.join(self.dest, self.file.filename), 'wb'))
-                else:
-                    try:
-                        extracted_files = extract_xpi(self.src, self.dest)
-                        self._verify_files(extracted_files)
-                    except Exception as err:
-                        task_log.error(
-                            'Error (%s) extracting %s' % (err, self.src))
-                        raise
+                self._extract_to_cache()
 
         return lock_attained
 
+    def is_prepared(self):
+        return self.is_extracted() and os.path.isfile(self.index_path)
+
+    def load_index(self):
+        """Load prepared metadata without walking or hashing the archive."""
+        if self._files is None:
+            if not self.is_extracted():
+                return False
+            try:
+                with open(self.index_path, encoding='utf-8') as index:
+                    self._files = json.load(index, object_pairs_hook=OrderedDict)
+            except FileNotFoundError:
+                return False
+            for path, entry in self._files.items():
+                entry['full'] = os.path.join(self.dest, path)
+        return True
+
+    def prepare(self):
+        """Extract and index under the same lock before signalling readiness."""
+        with archive_lock(self.file.pk) as acquired:
+            if not acquired:
+                return False
+            if self.is_prepared():
+                return True
+            if not self.is_extracted():
+                self._extract_to_cache()
+            files = self._get_files()
+            for entry in files.values():
+                del entry['full']
+            with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=self.cache_dir,
+                    delete=False) as index:
+                temporary_index = index.name
+                try:
+                    json.dump(files, index)
+                    os.fchmod(index.fileno(), 0o640)
+                    index.close()
+                    os.replace(temporary_index, self.index_path)
+                finally:
+                    if os.path.exists(temporary_index):
+                        os.unlink(temporary_index)
+            return True
+
+    def preparation_message(self):
+        return Message('file-viewer:{}'.format(self.archive_key))
+
+    def report_preparation_error(self, exc):
+        error = gettext('There was an error accessing file %s.') % self
+        if settings.DEBUG:
+            error = '{} {}'.format(error, exc)
+        self.preparation_message().save(error)
+        task_log.exception('Error preparing archive %s', self)
+
+    def _extract_to_cache(self):
+        os.makedirs(self.cache_dir, exist_ok=True)
+        is_xml = self.is_search_engine() and self.src.endswith('.xml')
+        if is_xml:
+            extracted = tempfile.mkdtemp(dir=self.cache_dir)
+        else:
+            extracted = extract_zip(self.src, temp_dir=self.cache_dir)
+        try:
+            if is_xml:
+                path = os.path.join(extracted, self.file.filename)
+                with storage.open(self.src, 'rb') as source:
+                    with open(path, 'wb') as target:
+                        shutil.copyfileobj(source, target)
+            # Both directories are on the shared volume. Publish the entire
+            # tree at once so other workers only see complete extractions.
+            os.chmod(extracted, 0o755)
+            os.rename(extracted, self.dest)
+        finally:
+            if os.path.exists(extracted):
+                rm_local_tmp_dir(extracted)
+
     def cleanup(self):
-        if os.path.exists(self.dest):
-            rm_local_tmp_dir(self.dest)
+        self._files = None
+        if os.path.isdir(self.cache_dir):
+            rm_local_tmp_dir(self.cache_dir)
 
     def is_search_engine(self):
         """Is our file for a search engine?"""
@@ -167,18 +200,15 @@ class FileViewer(object):
         """If the file has been extracted or not."""
         return os.path.exists(self.dest)
 
-    def _is_binary(self, mimetype, path):
+    def _is_binary(self, mimetype, path, header=b''):
         """Uses the filename to see if the file can be shown in HTML or not."""
         # Re-use the denied data from amo-validator to spot binaries.
         ext = os.path.splitext(path)[1][1:]
         if ext in denied_extensions:
             return True
 
-        if os.path.exists(path) and not os.path.isdir(path):
-            with storage.open(path, 'rb') as rfile:
-                data = tuple(bytearray(rfile.read(4)))
-            if any(data[:len(x)] == x for x in denied_magic_numbers):
-                return True
+        if header.startswith(denied_magic_numbers):
+            return True
 
         if mimetype:
             major, minor = mimetype.split('/')
@@ -258,13 +288,10 @@ class FileViewer(object):
         addon-file. Full of all the useful information you'll need to serve
         this file, build templates etc.
         """
-        if self._files:
-            return self._files
-
-        if not self.is_extracted():
-            extract_file(self)
-
-        self._files = cache_get_or_set(self._cache_key(), self._get_files)
+        if not self.load_index():
+            if not self.is_extracted():
+                return OrderedDict()
+            self._files = self._get_files()
         return self._files
 
     def truncate(self, filename, pre_length=15,
@@ -298,31 +325,6 @@ class FileViewer(object):
                 return short
         return 'plain'
 
-    def _verify_files(self, expected_files, raise_on_verify=False):
-        """Verifies that all files are properly extracted.
-
-        TODO: This should probably be extracted into a separate helper
-        once we can verify that it works as expected.
-        """
-        difference = self._check_dest_for_complete_listing(expected_files)
-
-        if difference:
-            if raise_on_verify:
-                error_msg = (
-                    'Error verifying extraction of %s. Difference: %s' % (
-                        self.src, ', '.join(list(difference))))
-                task_log.error(error_msg)
-                raise ValueError(error_msg)
-            else:
-                task_log.warning(
-                    'Calling fsync, files from %s extraction aren\'t'
-                    ' completely available.' % self.src)
-
-                self._fsync_dest_to_complete_listing(
-                    self._normalize_file_list(expected_files))
-
-                self._verify_files(expected_files, raise_on_verify=True)
-
     def _get_files(self, locale=None):
         result = OrderedDict()
 
@@ -331,17 +333,21 @@ class FileViewer(object):
             filename = os.path.basename(path)
             short = path[len(self.dest) + 1:]
             mime, encoding = mimetypes.guess_type(filename)
-            directory = os.path.isdir(path)
+            info = os.stat(path)
+            directory = stat.S_ISDIR(info.st_mode)
+            header = b''
 
             if not directory:
                 with open(path, 'rb') as fobj:
+                    header = fobj.read(4)
+                    fobj.seek(0)
                     sha256 = get_sha256(fobj)
             else:
                 sha256 = ''
 
             result[short] = {
                 'id': self.file.id,
-                'binary': self._is_binary(mime, path),
+                'binary': self._is_binary(mime, path, header),
                 'depth': short.count(os.sep),
                 'directory': directory,
                 'filename': filename,
@@ -349,53 +355,14 @@ class FileViewer(object):
                 'sha256': sha256,
                 'mimetype': mime or 'application/octet-stream',
                 'syntax': self.get_syntax(filename),
-                'modified': os.stat(path)[stat.ST_MTIME],
+                'modified': info[stat.ST_MTIME],
                 'short': short,
-                'size': os.stat(path)[stat.ST_SIZE],
+                'size': info.st_size,
                 'truncated': self.truncate(filename),
                 'version': self.file.version.version,
             }
 
         return result
-
-    def _check_dest_for_complete_listing(self, expected_files):
-        """Check that all files we expect are in `self.dest`."""
-        dest_len = len(self.dest)
-
-        files_to_verify = get_all_files(self.dest)
-
-        difference = (
-            set([name[dest_len:].strip('/') for name in files_to_verify]) -
-            set(self._normalize_file_list(expected_files)))
-
-        return difference
-
-    def _normalize_file_list(self, expected_files):
-        """Normalize file names, strip /tmp/xxxx/ prefix."""
-        prefix_len = settings.TMP_PATH.count('/')
-
-        normalized_files = filter(None, (
-            fname.strip('/').split('/')[prefix_len + 1:]
-            for fname in expected_files
-            if fname.startswith(settings.TMP_PATH)))
-
-        normalized_files = [os.path.join(*fname) for fname in normalized_files]
-
-        return normalized_files
-
-    def _fsync_dest_to_complete_listing(self, files):
-        # Now call fsync for every single file. This might block for a
-        # few milliseconds but it's still way faster than doing any
-        # kind of sleeps to wait for writes to happen.
-        for fname in files:
-            fpath = os.path.join(self.base_tmp_path, fname)
-            descriptor = os.open(fpath, os.O_RDONLY)
-            os.fsync(descriptor)
-
-        # Then make sure to call fsync on the top-level directory
-        top_descriptor = os.open(self.dest, os.O_RDONLY)
-        os.fsync(top_descriptor)
-
 
 class DiffHelper(object):
 
@@ -416,6 +383,9 @@ class DiffHelper(object):
 
     def is_extracted(self):
         return self.left.is_extracted() and self.right.is_extracted()
+
+    def load_index(self):
+        return self.left.load_index() and self.right.load_index()
 
     def get_url(self, short):
         return reverse('files.compare',

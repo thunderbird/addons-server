@@ -1,14 +1,44 @@
+from celery import Task
+
 import olympia.core.logger
 
+from olympia import amo
 from olympia.activity.models import ActivityLog, CommentLog, VersionLog
 from olympia.addons.models import Addon
 from olympia.amo.celery import task
 from olympia.amo.decorators import use_primary_db
+from olympia.files.file_viewer import FileViewer
+from olympia.files.tasks import queue_file_viewer
 from olympia.reviewers.models import AutoApprovalSummary
 from olympia.versions.models import Version
 
 
 log = olympia.core.logger.getLogger('z.task')
+
+
+def queue_review_archives(version_id):
+    try:
+        prepare_review_archives.apply_async(args=(version_id,), retry=False,
+                                            expires=15 * 60)
+    except Exception:
+        log.warning('Could not queue review preparation for version %s',
+                    version_id, exc_info=True)
+
+
+@task(base=Task, ignore_result=True)
+@use_primary_db
+def prepare_review_archives(version_id):
+    version = (Version.objects.filter(
+        pk=version_id, addon__status__in=amo.VALID_ADDON_STATUSES,
+        addon__disabled_by_user=False).first())
+    if not version or not version.is_unreviewed:
+        return
+    for candidate in (version, version.find_review_comparison()):
+        if candidate:
+            for file_ in candidate.all_files:
+                viewer = FileViewer(file_)
+                if not viewer.is_prepared():
+                    queue_file_viewer(viewer)
 
 
 @task
