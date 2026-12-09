@@ -168,7 +168,7 @@ def check_image(digest):
     )
 
 
-def apply_plan(label, *targets, apply=True, rollback=False):
+def apply_plan(label, *targets, apply=True, rollback=False, on_apply=None):
     print(f"::group::{label}", flush=True)
     try:
         with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temporary:
@@ -220,6 +220,8 @@ def apply_plan(label, *targets, apply=True, rollback=False):
             if apply:
                 if not rollback:
                     assert_current_branch()
+                if on_apply:
+                    on_apply()
                 pulumi(
                     "up",
                     *targets,
@@ -504,25 +506,22 @@ def main():
                 break
 
     new_image = candidate != digest
-    if new_image:
-        # Prepare dependencies while the services and cron keep serving the current image.
-        apply_plan(
-            "Production infrastructure",
-            "--exclude",
-            SCHEDULE_TARGET,
-            "--exclude",
-            RELEASE_TASK_DEFINITIONS,
-            "--exclude",
-            RELEASE_SERVICES,
-        )
-        assert_current_branch()
-        os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
+    os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
+    release_started = False
+
+    def mark_release_started():
+        nonlocal release_started
+        release_started = True
 
     try:
-        if new_image:
-            apply_plan("Application release", *RELEASE_TARGETS)
-        else:
-            apply_plan("Production infrastructure", "--exclude", SCHEDULE_TARGET)
+        # Keep services and new task definitions in the same saved plan so
+        # Pulumi can apply their dependencies in order.
+        apply_plan(
+            "Production application and infrastructure",
+            "--exclude",
+            SCHEDULE_TARGET,
+            on_apply=mark_release_started,
+        )
         verify_services(candidate, minimums, deployment["writable"])
         os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
         check_storage()
@@ -543,7 +542,7 @@ def main():
                 "--overwrite",
             )
     except (subprocess.CalledProcessError, RuntimeError):
-        if not new_image:
+        if not new_image or not release_started:
             raise
         os.environ["ATN_PROD_IMAGE_DIGEST"] = digest
         apply_plan(
