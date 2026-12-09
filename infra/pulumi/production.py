@@ -268,15 +268,16 @@ def fargate_service(
                 "awslogs-stream-prefix": "ecs",
             },
         }
-    task = aws.ecs.TaskDefinition(
-        f"{name}-taskdef",
-        family=name,
+    task_definition_args = dict(
         tags=tags,
         execution_role_arn=execution_role.arn,
         container_definitions=pulumi.Output.json_dumps(list(containers.values())),
         skip_destroy=True,
         opts=pulumi.ResourceOptions(depends_on=[execution_policy]),
         **task_config,
+    )
+    task = aws.ecs.TaskDefinition(
+        f"{name}-taskdef", family=name, **task_definition_args
     )
     service = aws.ecs.Service(
         name,
@@ -305,6 +306,7 @@ def fargate_service(
         "cluster": cluster,
         "service": service,
         "task_definition": task,
+        "task_definition_args": task_definition_args,
         "fargate_service_alb": alb,
     }
 

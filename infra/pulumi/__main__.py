@@ -1298,11 +1298,20 @@ def main():
             )
             for group, paths in search_config["paths"].items()
         ]
+        search_task = web["task_definition"]
+        if prod:
+            task_args = {
+                **web["task_definition_args"],
+                **search_config["task_definition"],
+            }
+            search_task = aws.ecs.TaskDefinition(
+                f"{search_name}-taskdef", family=search_name, **task_args
+            )
         aws.ecs.Service(
             search_name,
             name=search_name,
             cluster=web["cluster"].arn,
-            task_definition=web["task_definition"].arn,
+            task_definition=search_task.arn,
             desired_count=search_config.get("desired_count", 1)
             if services_enabled
             else 0,

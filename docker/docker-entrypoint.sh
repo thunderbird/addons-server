@@ -88,7 +88,7 @@ start_uvicorn() {
 }
 
 start_caddy() {
-    # Search and web share a task definition. ECS identifies the actual service.
+    # Search reuses the web Caddy configuration. ECS identifies the actual service.
     if [[ ${ATN_SERVICE:-web} == web && -n ${ECS_CONTAINER_METADATA_URI_V4:-} ]]; then
         local service_name
         service_name=$(curl -fsS --max-time 3 "${ECS_CONTAINER_METADATA_URI_V4}/task" |
