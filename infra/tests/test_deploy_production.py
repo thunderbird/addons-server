@@ -1,0 +1,175 @@
+"""Test the order of production deployment phases without AWS credentials."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import Mock, call, patch
+
+from infra.scripts import deploy_production as deploy
+
+
+class ApplyPlanTests(unittest.TestCase):
+    def test_preflight_failures_stop_before_starting_an_apply(self):
+        removed_listener = {
+            "op": "delete",
+            "urn": f"{deploy.URN}aws:lb/listenerRule:ListenerRule::{deploy.PREFIX}test",
+        }
+        for steps, message in (
+            ([removed_listener], "Unexpected plan operation"),
+            ([], "Superseded release"),
+        ):
+            with (
+                self.subTest(message=message),
+                patch.dict(os.environ, {"RUNNER_TEMP": str(Path.cwd())}),
+                patch.object(
+                    deploy, "pulumi", return_value=json.dumps({"steps": steps})
+                ) as pulumi,
+                patch.object(
+                    deploy,
+                    "assert_current_branch",
+                    side_effect=RuntimeError("Superseded release"),
+                ),
+            ):
+                on_apply = Mock()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    deploy.apply_plan("Test release", on_apply=on_apply)
+
+                on_apply.assert_not_called()
+                pulumi.assert_called_once()
+                self.assertEqual(pulumi.call_args.args[0], "preview")
+
+    def test_apply_hook_runs_after_the_branch_check_and_before_up(self):
+        operations = Mock()
+        operations.pulumi.side_effect = ['{"steps": []}', ""]
+        with (
+            patch.dict(os.environ, {"RUNNER_TEMP": str(Path.cwd())}),
+            patch.object(deploy, "pulumi", operations.pulumi),
+            patch.object(deploy, "assert_current_branch", operations.check_branch),
+        ):
+            deploy.apply_plan("Test release", on_apply=operations.on_apply)
+
+        preview, check_branch, on_apply, up = operations.mock_calls
+        self.assertEqual(preview.args[0], "preview")
+        self.assertEqual(check_branch, call.check_branch())
+        self.assertEqual(on_apply, call.on_apply())
+        self.assertEqual(up.args[0], "up")
+
+
+class ProductionReleaseTests(unittest.TestCase):
+    released = "sha256:" + "a" * 64
+    candidate = "sha256:" + "b" * 64
+
+    def setUp(self):
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        config = {
+            "deployment": {
+                "servicesEnabled": True,
+                "workersEnabled": True,
+                "writable": True,
+                "schedulesEnabled": True,
+            },
+            "resources": {
+                "tb:autoscale:EcsServiceAutoscaler": {"web": {"min_capacity": 2}},
+                "aws:ecs:Service": {"search": {"desired_count": 2}},
+            },
+        }
+        config_path = patches.enter_context(patch.object(deploy, "Path"))
+        config_path.return_value.read_text.return_value = json.dumps(config)
+        patches.enter_context(
+            patch.dict(
+                os.environ, {"APPLY": "true", "RELEASE_IMAGE_DIGEST": self.candidate}
+            )
+        )
+        self.operations = Mock()
+        functions = {
+            name: getattr(self.operations, name)
+            for name in (
+                "apply_plan",
+                "verify_services",
+                "check_storage",
+                "verify_public_search",
+                "verify_schedules",
+            )
+        }
+        patches.enter_context(
+            patch.multiple(
+                deploy,
+                check_app_secrets=Mock(),
+                read_released_image=Mock(return_value=self.released),
+                check_image=Mock(),
+                pulumi=Mock(),
+                services_below_minimum=Mock(return_value=[]),
+                aws=Mock(),
+                **functions,
+            )
+        )
+        self.operations.verify_public_search.return_value = None
+        self.plan_images = []
+
+    def record_plan_image(self, *_args, on_apply=None, **_kwargs):
+        self.plan_images.append(os.environ["ATN_PROD_IMAGE_DIGEST"])
+        if on_apply:
+            on_apply()
+
+    def test_rollout_keeps_new_task_definitions_and_services_in_one_plan(self):
+        self.operations.apply_plan.side_effect = self.record_plan_image
+
+        deploy.main()
+
+        calls = self.operations.mock_calls
+        self.assertEqual(calls[0].args[1:], ("--exclude", deploy.SCHEDULE_TARGET))
+        self.assertEqual(calls[1].args[0], self.candidate)
+        self.assertEqual(
+            calls[2:4], [call.check_storage(), call.verify_public_search()]
+        )
+        self.assertEqual(calls[4].args[1:], ("--target", deploy.SCHEDULE_TARGET))
+        self.assertEqual(
+            [step[0] for step in calls],
+            [
+                "apply_plan",
+                "verify_services",
+                "check_storage",
+                "verify_public_search",
+                "apply_plan",
+                "verify_schedules",
+            ],
+        )
+        self.assertEqual(self.plan_images, [self.candidate, self.candidate])
+
+    def test_failed_combined_apply_restores_released_image_and_cron(self):
+        failure = subprocess.CalledProcessError(1, ["pulumi", "up"])
+
+        def fail_first_apply(*args, **kwargs):
+            self.record_plan_image(*args, **kwargs)
+            if len(self.plan_images) == 1:
+                raise failure
+
+        self.operations.apply_plan.side_effect = fail_first_apply
+
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            deploy.main()
+
+        self.assertIs(error.exception, failure)
+        calls = self.operations.mock_calls
+        self.assertEqual(calls[0].args[1:], ("--exclude", deploy.SCHEDULE_TARGET))
+        self.assertEqual(calls[1].args[1:], deploy.RELEASE_TARGETS)
+        self.assertEqual(calls[1].kwargs, {"rollback": True})
+        self.assertEqual(calls[2].args[0], self.released)
+        self.assertEqual(calls[3].args[1:], ("--target", deploy.SCHEDULE_TARGET))
+        self.assertEqual(calls[3].kwargs, {"rollback": True})
+        self.assertEqual(
+            self.plan_images, [self.candidate, self.released, self.released]
+        )
+
+    def test_rejected_plan_ends_before_any_rollback(self):
+        self.operations.apply_plan.side_effect = RuntimeError("Superseded release")
+
+        with self.assertRaisesRegex(RuntimeError, "Superseded release"):
+            deploy.main()
+
+        self.operations.apply_plan.assert_called_once()
+        self.operations.verify_services.assert_not_called()

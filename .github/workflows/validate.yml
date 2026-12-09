@@ -90,3 +90,6 @@ jobs:
                   print(f'  [FAIL] {f}: {e}')
                   sys.exit(1)
           "
+
+      - name: Test production deployment sequencing
+        run: python3 -m unittest discover -s infra/tests -p test_deploy_production.py

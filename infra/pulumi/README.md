@@ -281,6 +281,14 @@ counts at or above the minimum. The production search service also preserves
 its running capacity at or above the configured minimum. The workflow waits
 for ECS stability and verifies the search task's write mode.
 
+The release applies infrastructure, ECS task definitions and services in one
+saved Pulumi plan. It updates cron schedules after the ECS and EFS checks.
+On rollback, the workflow restores the previous image using the current
+infrastructure configuration, including any newly dedicated task definitions.
+A failed apply can also block the targeted rollback if an ECS resource needs
+new infrastructure that was never created. Check the running ECS task
+definitions and schedule revisions if rollback fails.
+
 The workflow records the image digest in Parameter Store after ECS, EFS, cron
 and search verification. It uses that digest for previews and to restore the
 previous image if a rollout fails. A connection, rate limit, or gateway error
