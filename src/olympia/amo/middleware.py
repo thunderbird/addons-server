@@ -74,7 +74,12 @@ class LocaleAndAppURLMiddleware(MiddlewareMixin):
             query.pop('lang')
             return redirect_type(urlparams(new_path, **query))
 
-        if full_path != request.path:
+        # Keep the method and body when only the locale casing differs.
+        if (full_path != request.path and
+                (request.method in ('GET', 'HEAD') or
+                 full_path.lower() != request.path.lower())):
+            path_info = full_path[len(request.META['SCRIPT_NAME']):]
+            new_locale, new_app, _ = prefixer.split_path(path_info)
             query_string = request.META.get('QUERY_STRING', '')
             full_path = quote(full_path.encode('utf-8'))
 
@@ -89,13 +94,9 @@ class LocaleAndAppURLMiddleware(MiddlewareMixin):
 
             # Vary on Accept-Language or User-Agent if we changed the locale or
             # app.
-            old_app = prefixer.app
-            old_locale = prefixer.locale
-            new_locale, new_app, _ = prefixer.split_path(full_path)
-
-            if old_locale != new_locale:
+            if prefixer.locale != new_locale:
                 patch_vary_headers(response, ['Accept-Language'])
-            if old_app != new_app:
+            if prefixer.app != new_app:
                 patch_vary_headers(response, ['User-Agent'])
             return response
 

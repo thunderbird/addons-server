@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from six.moves.urllib_parse import urljoin
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import NoReverseMatch
 from django.test.client import RequestFactory
@@ -25,6 +26,7 @@ from olympia.amo import urlresolvers, utils
 from olympia.amo.templatetags import jinja_helpers
 from olympia.amo.tests import TestCase, reverse_ns, fix_webext_fixture
 from olympia.amo.utils import ImageCheck
+from olympia.lib.cache import make_key
 from olympia.versions.models import License
 
 
@@ -264,11 +266,11 @@ def test_epoch():
 
 def test_locale_url():
     rf = RequestFactory()
-    request = rf.get('/de', SCRIPT_NAME='/z')
+    request = rf.get('/EN-us', SCRIPT_NAME='/z')
     prefixer = urlresolvers.Prefixer(request)
     urlresolvers.set_url_prefix(prefixer)
     s = render('{{ locale_url("mobile") }}')
-    assert s == '/z/de/mobile'
+    assert s == '/z/en-US/mobile'
 
 
 def test_external_url():
@@ -467,6 +469,21 @@ def test_site_nav():
     assert content_de != content
 
     assert 'Erweiterungen' in content_de
+
+
+@pytest.mark.parametrize('helper,args,old_key', [
+    ('site_nav', (), 'site-nav-%s' % amo.THUNDERBIRD.id),
+    ('side_nav', (amo.ADDON_EXTENSION,), 'side-nav-%s-%s-all' %
+     (amo.THUNDERBIRD.id, amo.ADDON_EXTENSION)),
+])
+def test_nav_ignores_stale_fragment(helper, args, old_key):
+    cache.set(make_key(old_key, normalize=True), '/EN-US/thunderbird/')
+    context = {'request': Mock(APP=amo.THUNDERBIRD)}
+
+    with patch.object(jinja_helpers, '_' + helper,
+                      return_value='/en-US/thunderbird/'):
+        assert getattr(jinja_helpers, helper)(context, *args) == (
+            '/en-US/thunderbird/')
 
 
 def test_jinja_trans_monkeypatch():

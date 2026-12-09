@@ -97,21 +97,17 @@ class Prefixer(object):
         second, _, rest = first_rest.partition('/')
 
         first_lower = first.lower()
-        lang, dash, territory = first_lower.partition('-')
+        lang, dash, _ = first_lower.partition('-')
 
-        # Check language-territory first.
-        if first_lower in settings.LANGUAGES_DICT:
+        # Prefer the full locale, then fall back to the base language.
+        locale = settings.LANGUAGE_URL_MAP.get(first_lower)
+        if not locale and dash:
+            locale = settings.LANGUAGE_URL_MAP.get(lang)
+
+        if locale:
             if second in amo.APPS:
-                return first, second, rest
-            else:
-                return first, '', first_rest
-        # And check just language next.
-        elif dash and lang in settings.LANGUAGES_DICT:
-            first = lang
-            if second in amo.APPS:
-                return first, second, rest
-            else:
-                return first, '', first_rest
+                return locale, second, rest
+            return locale, '', first_rest
         elif first in amo.APPS:
             return '', first, first_rest
         else:

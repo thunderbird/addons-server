@@ -55,6 +55,32 @@ class MiddlewareTest(TestCase):
             assert response.status_code == 302
             assert response['Location'] == location
 
+    def test_locale_casing_redirect(self):
+        path = '/En-US/thunderbird/addon/Mixed-Slug/?q=a%2Bb&q=c'
+        for method in (self.rf.get, self.rf.head):
+            response = self.middleware.process_request(
+                method(path, SCRIPT_NAME='/addons'))
+            assert response.status_code == 302
+            assert response['Location'] == (
+                '/addons/en-US/thunderbird/addon/Mixed-Slug/?q=a%2Bb&q=c')
+            assert not response.has_header('Vary')
+
+        assert self.process('/en-US/thunderbird/addon/Mixed-Slug/',
+                            SCRIPT_NAME='/addons') is None
+
+    def test_post_with_noncanonical_locale(self):
+        request = self.rf.post('/EN-us/developers/', {'name': 'Example'})
+        assert self.middleware.process_request(request) is None
+        assert request.path_info == '/developers/'
+        assert request.LANG == 'en-US'
+        assert request.POST['name'] == 'Example'
+        assert urlresolvers.reverse('devhub.index') == '/en-US/developers/'
+
+        response = self.middleware.process_request(
+            self.rf.post('/EN-us/thunderbird/developers/'))
+        assert response.status_code == 302
+        assert response['Location'] == '/en-US/developers/'
+
     def process(self, *args, **kwargs):
         self.request = self.rf.get(*args, **kwargs)
         return self.middleware.process_request(self.request)
@@ -113,7 +139,7 @@ class MiddlewareTest(TestCase):
             self.assertUrlEqual(response['Location'], expected)
 
         check('/services?lang=fr', '/services')
-        check('/en-US/firefox?lang=fr', '/fr/firefox/')
+        check('/En-US/firefox?lang=fr', '/fr/firefox/')
         check('/de/admin/?lang=fr&foo=bar', '/fr/admin/?foo=bar')
         check('/en-US/firefox/?lang=fake', '/en-US/firefox/')
         check('/firefox/?lang=fr', '/fr/firefox/')
@@ -146,6 +172,8 @@ class TestPrefixer(TestCase):
         split_eq('/en-US/firefox/foo/', 'en-US', 'firefox', 'foo/')
         split_eq('/en-US/foo', 'en-US', '', 'foo')
         split_eq('/en-US/foo/', 'en-US', '', 'foo/')
+        split_eq('/en-us/thunderbird/foo', 'en-US', 'thunderbird', 'foo')
+        split_eq('/PT-br/foo/', 'pt-BR', '', 'foo/')
         split_eq('/bad/firefox/foo', '', 'firefox', 'foo')
         split_eq('/bad/firefox/foo/', '', 'firefox', 'foo/')
         split_eq('/firefox/foo', '', 'firefox', 'foo')
