@@ -1,9 +1,14 @@
 from contextlib import contextmanager
 
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import InterfaceError, OperationalError, connection
 
+from olympia.core import logger
 from olympia.stats.models import ThemeUpdateCount, UpdateCount
+
+
+log = logger.getLogger('z.stats')
+CONNECTION_ERRORS = (InterfaceError, OperationalError)
 
 
 @contextmanager
@@ -19,7 +24,12 @@ def stats_lock(operation):
             yield acquired == 1
         finally:
             if acquired == 1:
-                cursor.execute('SELECT RELEASE_LOCK(%s)', [name])
+                try:
+                    cursor.execute('SELECT RELEASE_LOCK(%s)', [name])
+                except CONNECTION_ERRORS:
+                    # MySQL releases advisory locks when their session closes.
+                    connection.close()
+                    log.warning('Lost the MySQL session while releasing %s', name)
 
 
 def migrate_theme_update_count(lwt, static_theme, **kw):

@@ -276,8 +276,8 @@ uses the writer and waits for all required days in the current 12-day window.
 Each phase is checkpointed by day and revision in EFS at
 `/var/addons/shared_storage/stats-pipeline/completed.json` so the next task can
 retry failed work. The independent 00:40 UTC `update-global-totals` job records
-point-in-time catalog counts in UTC. ECS limits imports to two hours and
-catalog totals to 30 minutes.
+point-in-time catalog counts in UTC. The scheduled commands time out after
+two hours for imports and 30 minutes for catalog totals.
 
 #### Move the schedules from EC2 to ECS
 
@@ -316,11 +316,19 @@ handoff. Run the command with that same `--day` to apply a revised handoff only
 for that date. The next scheduled import refreshes average daily users when
 the required dates are ready.
 
-To pause for rollback, disable `thunderbird-addons-prod-update-addon-daily-users`
+If an interrupted stats rebuild leaves its flag set, confirm that its queued
+and running tasks have cleared before rerunning
+`manage reindex --with-stats --force`. Imports resume after the stats alias
+switches.
+
+Automatic rollback restores the prior cron commands and timings with the
+previous image. Schedules introduced by the failed deploy stay disabled.
+
+To pause imports, disable `thunderbird-addons-prod-update-addon-daily-users`
 and `thunderbird-addons-prod-update-global-totals` in EventBridge Scheduler
 under the `thunderbird-addons-prod-cron` group in `us-west-2`. Wait for any
-running stats cron tasks to exit. Repeat the state check after an image rollback
-because the deployment workflow reconciles the schedules. Before re-enabling
+running stats cron tasks to exit. A successful production deploy reconciles
+the schedules, including those paused manually. Before re-enabling
 the legacy timers, reconcile the archived EC2 checkpoint with the completed
 revisions in the EFS checkpoint. A production deploy with the importer resumes
 the ECS schedules after the legacy timers are disabled and drained again.

@@ -17,7 +17,7 @@ import boto3
 from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
-from django.db import DEFAULT_DB_ALIAS, InterfaceError, OperationalError, connection, transaction
+from django.db import DEFAULT_DB_ALIAS, connection, transaction
 
 from olympia.addons.cron import calculate_addon_average_daily_users
 from olympia.amo.celery import app
@@ -26,14 +26,13 @@ from olympia.core import logger
 from olympia.lib.es.utils import is_reindexing_amo
 from olympia.stats import tasks
 from olympia.stats.models import UpdateCount
-from olympia.stats.utils import stats_lock
+from olympia.stats.utils import CONNECTION_ERRORS, stats_lock
 
 
 log = logger.getLogger('z.stats')
 READY_PREFIX = 'prod/atn/ready/'
 GROUPS = {'app': 6, 'locale': 5, 'os': 5, 'status': 5, 'version': 5}
 FIELD_SEPARATOR = re.compile(r'[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00]')
-CONNECTION_ERRORS = (InterfaceError, OperationalError)
 
 
 def utc_today():
@@ -240,10 +239,11 @@ def attempt(errors, label, operation, *args):
 @contextmanager
 def import_lock():
     with stats_lock('import') as acquired:
-        available = acquired and not is_reindexing_amo()
-        if not available:
+        if acquired and is_reindexing_amo(alias=settings.ES_INDEXES['stats']):
+            raise CommandError('A stats index rebuild is still marked active')
+        if not acquired:
             log.warning('Deferring ATN stats while another import or rebuild is active')
-        yield available
+        yield acquired
 
 
 def consume_day(s3, bucket, manifest, checkpoint, state, errors, *, dry_run, validate_only):
@@ -325,11 +325,16 @@ def consume(s3, bucket, checkpoint, first_day, *, only_day=None, dry_run=False, 
         if missing:
             log.info('Average waits for required imports %s', ', '.join(missing))
         else:
-            with import_lock() as available:
-                if available and attempt(errors, 'average daily users', write_average):
-                    state['average_pending'] = False
-                    save_checkpoint(checkpoint, state)
-                    log.info('Updated average daily users')
+            try:
+                with import_lock() as available:
+                    if available and attempt(errors, 'average daily users', write_average):
+                        state['average_pending'] = False
+                        save_checkpoint(checkpoint, state)
+                        log.info('Updated average daily users')
+            except CONNECTION_ERRORS:
+                connection.close()
+                log.exception('Database error while updating average daily users')
+                errors.append('database average daily users')
 
     if errors:
         raise CommandError(f'ATN stats operations failed: {", ".join(errors)}')

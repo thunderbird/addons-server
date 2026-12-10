@@ -434,19 +434,60 @@ def check_storage():
         )
 
 
-def verify_schedules(resources, digest, enabled):
-    group = f"{PREFIX}cron"
+def get_schedule(name):
+    return aws(
+        "scheduler",
+        "get-schedule",
+        "--group-name",
+        f"{PREFIX}cron",
+        "--name",
+        PREFIX + name,
+    )
+
+
+def snapshot_schedules(resources):
+    schedules = {}
+    for name in resources["aws:scheduler:ScheduledTasks"]:
+        try:
+            schedule = get_schedule(name)
+        except subprocess.CalledProcessError as error:
+            if "(ResourceNotFoundException)" not in (error.stderr or ""):
+                raise
+            # A schedule introduced by the candidate may require its image.
+            schedules[name] = {"state": "DISABLED"}
+        else:
+            schedules[name] = {
+                "state": schedule["State"],
+                "schedule_expression": schedule["ScheduleExpression"],
+                "schedule_expression_timezone": schedule.get(
+                    "ScheduleExpressionTimezone", "UTC"
+                ),
+                "target_input": schedule["Target"].get("Input"),
+            }
+    return schedules
+
+
+def verify_schedules(resources, digest, enabled, previous=None):
     outputs = json.loads(pulumi("stack", "output", "--json", capture=True))
     task_definition = outputs["cron_task_definition_arn"]
     verify_task_definition(task_definition, digest)
     for name in resources["aws:scheduler:ScheduledTasks"]:
-        schedule = aws(
-            "scheduler", "get-schedule", "--group-name", group, "--name", PREFIX + name
-        )
+        schedule = get_schedule(name)
+        expected = (previous or {}).get(name, {})
         if schedule["Target"]["EcsParameters"]["TaskDefinitionArn"] != task_definition:
             raise RuntimeError(f"Unexpected cron revision in {name}")
-        if schedule["State"] != ("ENABLED" if enabled else "DISABLED"):
+        if schedule["State"] != (
+            expected.get("state", "ENABLED") if enabled else "DISABLED"
+        ):
             raise RuntimeError(f"Unexpected state in schedule {name}")
+        if "schedule_expression" in expected and (
+            schedule["ScheduleExpression"] != expected["schedule_expression"]
+            or schedule.get("ScheduleExpressionTimezone", "UTC")
+            != expected["schedule_expression_timezone"]
+            or json.loads(schedule["Target"].get("Input") or "null")
+            != json.loads(expected["target_input"] or "null")
+        ):
+            raise RuntimeError(f"Unexpected cron timing or input in {name}")
 
 
 def main():
@@ -490,22 +531,18 @@ def main():
         apply_plan("Production infrastructure preview", apply=False)
         return
 
-    if released and not deployment["workersEnabled"]:
-        for name in resources["aws:scheduler:ScheduledTasks"]:
-            schedule = aws(
-                "scheduler",
-                "get-schedule",
-                "--group-name",
-                f"{PREFIX}cron",
-                "--name",
-                PREFIX + name,
-            )
-            if schedule["State"] == "ENABLED":
-                apply_plan("Pause production schedules", "--target", SCHEDULE_TARGET)
-                verify_schedules(resources, digest, enabled=False)
-                break
-
     new_image = candidate != digest
+    previous_schedules = (
+        snapshot_schedules(resources)
+        if new_image or (released and not deployment["workersEnabled"])
+        else {}
+    )
+    if not deployment["workersEnabled"] and any(
+        schedule["state"] == "ENABLED" for schedule in previous_schedules.values()
+    ):
+        apply_plan("Pause production schedules", "--target", SCHEDULE_TARGET)
+        verify_schedules(resources, digest, enabled=False)
+
     os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
     release_started = False
 
@@ -545,17 +582,18 @@ def main():
         if not new_image or not release_started:
             raise
         os.environ["ATN_PROD_IMAGE_DIGEST"] = digest
+        os.environ["ATN_PROD_ROLLBACK_SCHEDULES"] = json.dumps(previous_schedules)
         apply_plan(
-            "Restore previous application image", *RELEASE_TARGETS, rollback=True
-        )
-        verify_services(digest, minimums, deployment["writable"])
-        apply_plan(
-            "Restore previous cron revision",
+            "Restore previous application image and cron schedules",
+            *RELEASE_TARGETS,
             "--target",
             SCHEDULE_TARGET,
             rollback=True,
         )
-        verify_schedules(resources, digest, deployment["schedulesEnabled"])
+        verify_schedules(
+            resources, digest, deployment["schedulesEnabled"], previous_schedules
+        )
+        verify_services(digest, minimums, deployment["writable"])
         # The candidate's SSM write may have succeeded even if the command failed.
         aws(
             "ssm",

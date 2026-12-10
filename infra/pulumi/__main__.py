@@ -1815,10 +1815,26 @@ def main():
         # Get private subnet IDs
         private_subnet_ids = [s.id for s in private_subnets]
 
+        previous_schedules = (
+            json.loads(os.environ.get("ATN_PROD_ROLLBACK_SCHEDULES", "{}"))
+            if prod
+            else {}
+        )
         for task_name, task_config in scheduled_tasks_config.items():
-            schedule_expr = task_config.get("schedule_expression", "rate(1 day)")
+            previous = previous_schedules.get(task_name, {})
+            schedule_expr = previous.get(
+                "schedule_expression",
+                task_config.get("schedule_expression", "rate(1 day)"),
+            )
             command = task_config.get("command", ["manage", "help"])
             description = task_config.get("description", f"Scheduled task: {task_name}")
+            state = task_config.get("state", "DISABLED")
+            if prod:
+                state = (
+                    previous.get("state", "ENABLED")
+                    if schedules_enabled
+                    else "DISABLED"
+                )
 
             # Create the schedule
             aws.scheduler.Schedule(
@@ -1826,7 +1842,9 @@ def main():
                 name=f"{project.name_prefix}-{task_name}",
                 group_name=schedule_group.name,
                 schedule_expression=schedule_expr,
-                schedule_expression_timezone="UTC",
+                schedule_expression_timezone=previous.get(
+                    "schedule_expression_timezone", "UTC"
+                ),
                 description=description,
                 flexible_time_window=aws.scheduler.ScheduleFlexibleTimeWindowArgs(
                     mode="OFF"  # Would run exactly at scheduled time
@@ -1845,13 +1863,18 @@ def main():
                             assign_public_ip=False,
                         ),
                     ),
-                    input=json.dumps(
-                        {"containerOverrides": [{"name": "cron", "command": command}]}
+                    input=previous.get(
+                        "target_input",
+                        json.dumps(
+                            {
+                                "containerOverrides": [
+                                    {"name": "cron", "command": command}
+                                ]
+                            }
+                        ),
                     ),
                 ),
-                state=("ENABLED" if schedules_enabled else "DISABLED")
-                if prod
-                else task_config.get("state", "DISABLED"),
+                state=state,
                 opts=pulumi.ResourceOptions(
                     parent=schedule_group,
                     depends_on=[

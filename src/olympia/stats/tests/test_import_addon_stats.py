@@ -21,6 +21,7 @@ from olympia.lib.es.models import Reindexing
 from olympia.stats import tasks
 from olympia.stats.management.commands import import_addon_stats as importer
 from olympia.stats.models import UpdateCount
+from olympia.stats.utils import stats_lock
 
 
 DAY = '2026-12-08'
@@ -233,6 +234,43 @@ def test_import_reconnects_before_processing_the_next_day(handoffs, phases, tmp_
 
 
 @pytest.mark.django_db(transaction=True)
+def test_disconnect_does_not_mask_the_work_failure():
+    def disconnect(session):
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('KILL CONNECTION %s', [session])
+        finally:
+            connection.close()
+
+    with pytest.raises(ValueError, match='original work failure'):
+        with stats_lock('import') as acquired:
+            assert acquired
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT CONNECTION_ID()')
+                session, = cursor.fetchone()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(disconnect, session).result(timeout=10)
+            raise ValueError('original work failure')
+
+    with stats_lock('import') as acquired:
+        assert acquired
+
+
+@pytest.mark.django_db(transaction=True)
+def test_average_disconnect_keeps_the_prior_import_errors(handoffs, phases, tmp_path):
+    handoffs.ready(DAY)
+    handoffs.ready(NEXT_DAY)
+    phases.index_counts.side_effect = [RuntimeError('Search unavailable'), None]
+    phases.write_average.side_effect = OperationalError(2013, 'Lost connection')
+    checkpoint = tmp_path / 'completed.json'
+
+    with pytest.raises(CommandError, match=f'index {DAY}, database average daily users'):
+        importer.consume(handoffs, 'bucket', checkpoint, date.fromisoformat(DAY))
+
+    assert json.loads(checkpoint.read_bytes())['average_pending'] is True
+
+
+@pytest.mark.django_db(transaction=True)
 def test_rebuild_cannot_gather_stats_during_an_import(handoffs, phases, settings, monkeypatch):
     settings.ENABLE_ADDON_STATS_INDEX = True
     gather = Mock()
@@ -346,9 +384,8 @@ def test_import_waits_for_a_dispatched_rebuild(handoffs, phases, settings, monke
     handoffs.ready(DAY)
     monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
     args = ('--bucket=bucket', f'--first-day={DAY}')
-    call_command('import_addon_stats', *args)
-    with pytest.raises(CommandError, match='Another stats import or rebuild is active'):
-        call_command('import_addon_stats', '--bucket=bucket', f'--day={DAY}')
+    with pytest.raises(CommandError, match='A stats index rebuild is still marked active'):
+        call_command('import_addon_stats', *args)
 
     assert phases.mock_calls == []
     checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
@@ -357,6 +394,7 @@ def test_import_waits_for_a_dispatched_rebuild(handoffs, phases, settings, monke
     # The workflow removes its own flag after switching the stats alias.
     stats_flag = Reindexing.objects.get(alias=settings.ES_INDEXES['stats'])
     reindex.unflag_database(new_index__in=[stats_flag.new_index])
+    Reindexing.objects.flag_reindexing_amo('new-addons', 'old-addons', settings.ES_INDEXES['default'])
     call_command('import_addon_stats', *args)
 
     assert json.loads(checkpoint.read_bytes())['completed'] == {DAY: 'revision'}
@@ -389,6 +427,11 @@ def test_import_updates_counts_and_rejects_removals_atomically(handoffs):
 
     importer.import_counts(handoffs, 'bucket', manifest, False, True)
     assert UpdateCount.objects.get(addon=addon, date=DAY).pk == first.pk
+
+    changed = handoffs.ready(DAY, revision='changed', count=4)
+    with pytest.raises(CommandError, match='ATN import parity mismatch'):
+        importer.import_counts(handoffs, 'bucket', changed, False, True)
+    assert UpdateCount.objects.get(addon=addon, date=DAY).count == 3
 
     other = addon_factory(guid='other@example')
     revised = handoffs.ready(DAY, revision='different', guid=other.guid, count=5)
