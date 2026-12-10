@@ -13,6 +13,11 @@ from urllib.request import urlopen
 
 import yaml
 
+from infra.scripts.ecs_release import (
+    assert_release_branch,
+    run_migrations,
+    wait_for_worker,
+)
 
 PARAMETER = "/atn/prod/released-image-digest"
 SECRET_PREFIX = "atn/prod/fargate"
@@ -22,6 +27,9 @@ PREFIX = "thunderbird-addons-prod-"
 URN = "urn:pulumi:prod::thunderbird-addons::"
 TASK_DEFINITION = "aws:ecs/taskDefinition:TaskDefinition"
 SCHEDULE_TARGET = f"{URN}**aws:scheduler/schedule:Schedule::{PREFIX}*"
+SERVICE_TARGET = f"{URN}**aws:ecs/service:Service::{PREFIX}*"
+WORKER = f"{PREFIX}worker"
+WORKER_TARGET = f"{URN}**aws:ecs/service:Service::{WORKER}"
 ALLOWED_OPERATIONS = {"same", "read", "refresh", "create", "update"}
 TASK_REPLACEMENTS = {"replace", "create-replacement", "delete-replaced"}
 AUTOSCALING_DELETES = {
@@ -100,12 +108,7 @@ def pulumi(*args, capture=False):
 
 
 def assert_current_branch():
-    ref = "refs/heads/production"
-    head = run("git", "ls-remote", "--exit-code", "origin", ref, capture=True).split()[
-        0
-    ]
-    if os.environ["GITHUB_REF"] != ref or head != os.environ["GITHUB_SHA"]:
-        raise RuntimeError("A newer production commit has superseded this deployment")
+    assert_release_branch("production")
 
 
 def read_released_image():
@@ -340,10 +343,21 @@ def verify_public_search():
     return None
 
 
-def check_storage():
-    cluster = PREFIX + "worker"
+def cron_task_configuration():
     outputs = json.loads(pulumi("stack", "output", "--json", capture=True))
-    task_definition = outputs["cron_task_definition_arn"]
+    network = {
+        "awsvpcConfiguration": {
+            "subnets": outputs["private_subnet_ids"],
+            "securityGroups": [outputs["production_worker_security_group_id"]],
+            "assignPublicIp": "DISABLED",
+        }
+    }
+    return outputs["cron_task_definition_arn"], network
+
+
+def check_storage():
+    cluster = WORKER
+    task_definition, network = cron_task_configuration()
     definition = aws(
         "ecs", "describe-task-definition", "--task-definition", task_definition
     )
@@ -361,13 +375,6 @@ def check_storage():
             {"name": "cron", "command": ["python3", "-c", STORAGE_CHECK]}
         ]
     }
-    networking = {
-        "awsvpcConfiguration": {
-            "subnets": outputs["private_subnet_ids"],
-            "securityGroups": [outputs["production_worker_security_group_id"]],
-            "assignPublicIp": "DISABLED",
-        }
-    }
     result = aws(
         "ecs",
         "run-task",
@@ -380,7 +387,7 @@ def check_storage():
         "--overrides",
         json.dumps(overrides),
         "--network-configuration",
-        json.dumps(networking),
+        json.dumps(network),
     )
     if result["failures"]:
         raise RuntimeError(f"EFS check task failed to start: {result['failures']}")
@@ -457,6 +464,26 @@ def verify_schedules(resources, digest, enabled):
             raise RuntimeError(f"Unexpected state in schedule {name}")
 
 
+def migrate_database(digest):
+    import boto3
+
+    task_definition, network = cron_task_configuration()
+    run_migrations(
+        boto3.client("ecs"),
+        boto3.client("logs"),
+        "prod",
+        network,
+        task_definition,
+        digest,
+    )
+
+
+def verify_worker(digest):
+    import boto3
+
+    wait_for_worker(boto3.client("ecs"), WORKER, digest)
+
+
 def main():
     config = yaml.safe_load(Path("config.prod.yaml").read_text())
     deployment, resources = config["deployment"], config["resources"]
@@ -505,8 +532,26 @@ def main():
         verify_schedules(resources, digest, enabled=False)
 
     os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
-    # Keep services and new task definitions in the same saved plan so
-    # Pulumi can apply their dependencies in order.
+    if deployment["writable"]:
+        # Prepare infrastructure and register the new revisions before running
+        # migrations. Services and their autoscalers can depend on one another.
+        apply_plan(
+            "Prepare production release",
+            "--exclude",
+            SERVICE_TARGET,
+            "--exclude",
+            f"{URN}**aws:appautoscaling/target:Target::{PREFIX}*",
+            "--exclude",
+            f"{URN}**aws:appautoscaling/policy:Policy::{PREFIX}*",
+            "--exclude",
+            SCHEDULE_TARGET,
+        )
+        migrate_database(candidate)
+
+    if deployment["workersEnabled"]:
+        apply_plan("Production Celery workers", "--target", WORKER_TARGET)
+        verify_worker(candidate)
+
     apply_plan(
         "Production application and infrastructure", "--exclude", SCHEDULE_TARGET
     )

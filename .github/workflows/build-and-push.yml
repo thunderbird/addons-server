@@ -175,6 +175,7 @@ jobs:
         env:
           PULUMI_ACCESS_TOKEN: ${{ steps.pulumi-auth.outputs.pulumi-access-token }}
           PULUMI_EXPERIMENTAL: "true"  # Needed for 'up --plan'.
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           # Only release resources in the stage stack. It also owns rules in the shared VPC.
           prefix='urn:pulumi:stage::thunderbird-addons::'
@@ -184,6 +185,7 @@ jobs:
             --target "${prefix}**aws:ec2/securityGroup:SecurityGroup::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:elasticsearch/domain:Domain::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-search-bootstrap"
+            --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-migrations"
           )
           worker_targets=(
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-worker-taskdef"

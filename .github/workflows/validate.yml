@@ -63,7 +63,7 @@ jobs:
 
       - name: Validate YAML config
         run: |
-          pip install --quiet pyyaml
+          pip install --quiet pyyaml boto3
           python3 -c "
           import yaml, sys
           for f in ['infra/pulumi/config.stage.yaml', 'infra/pulumi/config.prod.yaml',
@@ -91,5 +91,5 @@ jobs:
                   sys.exit(1)
           "
 
-      - name: Test production deployment sequencing
-        run: python3 -m unittest discover -s infra/tests -p test_deploy_production.py
+      - name: Test ECS deployment sequencing
+        run: python3 -m unittest discover -s infra/tests

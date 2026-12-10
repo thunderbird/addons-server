@@ -1638,9 +1638,7 @@ def main():
             ]
         )
 
-        cron_task_definition = aws.ecs.TaskDefinition(
-            f"{project.name_prefix}-cron",
-            family=f"{project.name_prefix}-cron",
+        cron_task_args = dict(
             cpu="512",  # 0.5 vCPU - probably sufficient for management commands
             memory="1024",  # 1 GB
             network_mode="awsvpc",
@@ -1648,7 +1646,6 @@ def main():
             execution_role_arn=cron_execution_role.arn,
             task_role_arn=cron_task_role.arn,
             container_definitions=cron_container_def,
-            skip_destroy=True if prod else None,
             volumes=[
                 aws.ecs.TaskDefinitionVolumeArgs(
                     name="addons-efs",
@@ -1681,6 +1678,19 @@ def main():
                 else efs_mount_targets or None,
             ),
         )
+        cron_name = f"{project.name_prefix}-cron"
+        cron_task_definition = aws.ecs.TaskDefinition(
+            cron_name,
+            family=cron_name,
+            skip_destroy=True if prod else None,
+            **cron_task_args,
+        )
+        if not prod:
+            # Keep the current cron revision active until stage updates its schedules.
+            migration_name = f"{project.name_prefix}-migrations"
+            aws.ecs.TaskDefinition(
+                migration_name, family=migration_name, **cron_task_args
+            )
 
         # Run index initialization before ECS switches the web and worker services.
         if not prod:
