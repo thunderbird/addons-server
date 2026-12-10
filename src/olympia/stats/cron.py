@@ -22,9 +22,6 @@ cron_log = olympia.core.logger.getLogger('z.cron')
 
 def update_global_totals(date=None):
     """Update global statistics totals."""
-    if settings.ATN_STATS_HANDOFF_BUCKET and date is None:
-        return call_command('import_addon_stats', catalog_only=True)
-
     raise_if_reindex_in_progress('amo')
 
     if date:

@@ -1,18 +1,21 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection, router
+from django.db import OperationalError, connection, router
 
 import pytest
 
-from olympia.amo.tests import addon_factory
+from olympia.addons.models import Addon
+from olympia.amo.models import use_primary_db
+from olympia.amo.tests import addon_factory, create_switch
 from olympia.lib.es.management.commands import reindex
 from olympia.lib.es.models import Reindexing
 from olympia.stats import tasks
@@ -88,6 +91,24 @@ def test_verify_artifacts_and_keep_escaped_fields(handoffs, tmp_path):
     assert (tmp_path / DAY / 'update_counts_by_status.hive').read_bytes() == original
 
 
+@pytest.mark.parametrize('row', [
+    f'{NEXT_DAY}\taddon@example\tuserEnabled\t3\t112\n',
+    f'{DAY}\taddon@example\tuser\nEnabled\t3\t112\n',
+    f'{DAY}\taddon@example\tuser\u2028Enabled\t3\t112\n',
+    f'{DAY}\taddon@example\tuserEnabled\t-1\t112\n',
+    f'{DAY}\taddon@example\tuserEnabled\tNaN\t112\n',
+    f'{DAY}\taddon@example\tuserEnabled\t3\n',
+])
+def test_rejects_malformed_rows(row):
+    valid = f'{DAY}\taddon@example\tuserEnabled\t3\t112'
+    output = BytesIO()
+    importer.write_valid_rows((row + valid + '\n').encode(), output, DAY, 5)
+
+    assert output.getvalue() == (valid + '\r\n').encode()
+    with pytest.raises(ValueError, match='No usable artifact rows'):
+        importer.write_valid_rows(row.encode(), BytesIO(), DAY, 5)
+
+
 def test_dry_run_rejects_checksum_mismatch(handoffs, tmp_path):
     manifest = handoffs.ready(DAY)
     handoffs.objects[manifest['artifacts']['os']['key']] = b'wrong'
@@ -99,6 +120,7 @@ def test_dry_run_rejects_checksum_mismatch(handoffs, tmp_path):
     assert not checkpoint.exists()
 
 
+@pytest.mark.django_db
 def test_retries_only_the_failed_index_and_imports_a_new_revision(handoffs, phases, tmp_path):
     manifest = handoffs.ready(DAY)
     checkpoint = tmp_path / 'completed.json'
@@ -130,6 +152,7 @@ def test_retries_only_the_failed_index_and_imports_a_new_revision(handoffs, phas
     assert json.loads(checkpoint.read_bytes())['completed'][DAY] == 'second-revision'
 
 
+@pytest.mark.django_db
 def test_imports_later_days_but_average_waits_for_missing_day(handoffs, phases, tmp_path):
     checkpoint = tmp_path / 'completed.json'
     first_day = date.fromisoformat(DAY)
@@ -148,27 +171,69 @@ def test_imports_later_days_but_average_waits_for_missing_day(handoffs, phases, 
 
 
 @pytest.mark.django_db
-def test_production_cron_entry_points_use_the_handoff(handoffs, phases, settings, monkeypatch):
+def test_import_command_uses_configured_handoff(handoffs, phases, settings, monkeypatch):
     settings.ATN_STATS_HANDOFF_BUCKET = 'handoff-bucket'
     settings.ATN_STATS_HANDOFF_FIRST_DAY = DAY
     settings.READ_ONLY = False
     handoffs.ready(DAY)
     ready = Mock(return_value=handoffs)
-    catalog = Mock()
     monkeypatch.setattr(importer.boto3, 'client', ready)
-    monkeypatch.setattr(importer, 'write_catalog_totals', catalog)
 
-    call_command('cron', 'update_addon_average_daily_users')
-    call_command('cron', 'update_global_totals')
+    call_command('import_addon_stats')
 
     ready.assert_called_once_with('s3', region_name='us-west-2')
     checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
     assert json.loads(checkpoint.read_bytes())['completed'] == {DAY: 'revision'}
-    catalog.assert_called_once()
+
+
+@pytest.mark.django_db
+def test_corrects_one_historical_day_without_listing_handoffs(handoffs, phases, settings, monkeypatch):
+    earlier_day = '2026-11-30'
+    manifest = handoffs.ready(earlier_day)
+    handoffs.ready('2026-12-01')
+    handoffs.ready(DAY)
+    settings.ATN_STATS_HANDOFF_FIRST_DAY = DAY
+    monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
+    listing = Mock(side_effect=AssertionError('Single-day import listed other days'))
+    monkeypatch.setattr(handoffs, 'get_paginator', listing)
+
+    call_command('import_addon_stats', '--bucket=bucket', f'--day={earlier_day}')
+
+    assert phases.mock_calls == [
+        call.import_counts(handoffs, 'bucket', manifest, False, False),
+        call.index_counts(earlier_day),
+        call.write_metrics_totals(earlier_day),
+    ]
+    checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
+    assert json.loads(checkpoint.read_bytes())['completed'] == {earlier_day: 'revision'}
 
 
 @pytest.mark.django_db(transaction=True)
-def test_rebuild_cannot_gather_stats_during_an_import(settings, monkeypatch):
+def test_import_reconnects_before_processing_the_next_day(handoffs, phases, tmp_path):
+    handoffs.ready(DAY)
+    handoffs.ready(NEXT_DAY)
+    sessions = []
+
+    def import_counts(s3, bucket, manifest, dry_run, validate_only):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT CONNECTION_ID(), IS_USED_LOCK('stats_pipeline_import')")
+            session, owner = cursor.fetchone()
+        assert owner == session
+        sessions.append(session)
+        if manifest['day'] == DAY:
+            raise OperationalError(2013, 'Lost connection')
+
+    phases.import_counts.side_effect = import_counts
+    checkpoint = tmp_path / 'completed.json'
+    with pytest.raises(CommandError, match=f'database {DAY}'):
+        importer.consume(handoffs, 'bucket', checkpoint, date.fromisoformat(DAY))
+
+    assert len(set(sessions)) == 2
+    assert json.loads(checkpoint.read_bytes())['completed'] == {NEXT_DAY: 'revision'}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_rebuild_cannot_gather_stats_during_an_import(handoffs, phases, settings, monkeypatch):
     settings.ENABLE_ADDON_STATS_INDEX = True
     gather = Mock()
     monkeypatch.setattr(reindex, 'gather_index_data_tasks', gather)
@@ -179,15 +244,18 @@ def test_rebuild_cannot_gather_stats_during_an_import(settings, monkeypatch):
         finally:
             connection.close()
 
-    def consume(*args, **kwargs):
+    def import_counts(*args):
         # A second MySQL session must be excluded even before a flag exists.
         with ThreadPoolExecutor(max_workers=1) as executor:
             with pytest.raises(CommandError, match='stats import or rebuild is already running'):
                 executor.submit(rebuild).result(timeout=10)
 
-    monkeypatch.setattr(importer, 'consume', consume)
+    handoffs.ready(DAY)
+    monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
+    phases.import_counts.side_effect = import_counts
     call_command('import_addon_stats', '--bucket=bucket', f'--first-day={DAY}')
 
+    phases.import_counts.assert_called_once()
     gather.assert_not_called()
 
 
@@ -203,6 +271,56 @@ def test_rebuild_indexes_update_counts_from_the_writer(monkeypatch):
 
     replica.assert_not_called()
     assert bulk.call_args[0][1][0]['count'] == 42
+
+
+@pytest.mark.django_db
+def test_eager_index_failure_leaves_the_day_in_progress(handoffs, settings, monkeypatch):
+    settings.ENABLE_ADDON_STATS_INDEX = True
+    addon = addon_factory(guid='addon@example')
+    handoffs.ready(DAY, count=3)
+    monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
+    monkeypatch.setattr(tasks, 'bulk_index', Mock(side_effect=RuntimeError('Search unavailable')))
+    args = ('--bucket=bucket', f'--day={DAY}')
+
+    with pytest.raises(CommandError, match=f'index {DAY}'):
+        call_command('import_addon_stats', *args)
+
+    checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
+    state = json.loads(checkpoint.read_bytes())
+    assert state['completed'] == {}
+    assert state['progress'][DAY] == {'revision': 'revision', 'imported': True, 'totals': True}
+    count = UpdateCount.objects.get(addon=addon, date=DAY)
+    bulk = Mock()
+    monkeypatch.setattr(tasks, 'bulk_index', bulk)
+
+    call_command('import_addon_stats', *args)
+
+    assert bulk.call_args[0][1][0]['count'] == 3
+    assert UpdateCount.objects.get(addon=addon, date=DAY).pk == count.pk
+    assert json.loads(checkpoint.read_bytes())['completed'] == {DAY: 'revision'}
+
+
+def test_index_counts_requires_enabled_index(settings):
+    settings.ENABLE_ADDON_STATS_INDEX = False
+    with pytest.raises(CommandError, match='statistics indexing is disabled'):
+        importer.index_counts(DAY)
+
+
+@pytest.mark.django_db
+def test_average_uses_the_writer_and_respects_the_switch(monkeypatch):
+    addon = addon_factory()
+    UpdateCount.objects.create(addon=addon, date=date.today() - timedelta(days=1), count=42)
+    with pytest.raises(CommandError, match='statistics processing is disabled'):
+        importer.write_average()
+    create_switch('local-statistics-processing')
+    replica = Mock(side_effect=AssertionError('Used the reader for average daily users'))
+    monkeypatch.setattr('olympia.addons.cron.multidb.get_slave', replica)
+
+    with use_primary_db(), importer.synchronous_tasks():
+        importer.write_average()
+
+    replica.assert_not_called()
+    assert Addon.unfiltered.get(pk=addon.pk).average_daily_users == 42
 
 
 @pytest.mark.django_db
@@ -229,6 +347,8 @@ def test_import_waits_for_a_dispatched_rebuild(handoffs, phases, settings, monke
     monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
     args = ('--bucket=bucket', f'--first-day={DAY}')
     call_command('import_addon_stats', *args)
+    with pytest.raises(CommandError, match='Another stats import or rebuild is active'):
+        call_command('import_addon_stats', '--bucket=bucket', f'--day={DAY}')
 
     assert phases.mock_calls == []
     checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
@@ -251,6 +371,14 @@ def test_concurrent_imports_share_an_exclusive_lock(tmp_path):
             assert catalog
 
 
+def test_catalog_command_reports_a_held_lock(settings):
+    directory = Path(settings.SHARED_STORAGE) / 'stats-pipeline'
+    with importer.job_lock(directory, 'catalog') as acquired:
+        assert acquired
+        with pytest.raises(CommandError, match='Another stats task owns the catalog lock'):
+            call_command('import_addon_stats', '--catalog-only')
+
+
 @pytest.mark.django_db
 def test_import_updates_counts_and_rejects_removals_atomically(handoffs):
     addon = addon_factory(guid='addon@example')
@@ -270,15 +398,23 @@ def test_import_updates_counts_and_rejects_removals_atomically(handoffs):
     assert not UpdateCount.objects.filter(addon=other, date=DAY).exists()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_catalog_retry_keeps_successful_point_in_time_counts(monkeypatch):
     day = date.fromisoformat(DAY)
     monkeypatch.setattr(importer, 'utc_today', lambda: date.fromisoformat(NEXT_DAY))
     count_first = Mock(return_value=9)
-    count_second = Mock(side_effect=[ValueError('temporary failure'), 5])
-    monkeypatch.setattr(importer.tasks, '_get_daily_jobs', lambda day: {
-        'addon_count_public': count_first, 'collection_count_total': count_second,
-    })
+    count_second = Mock(side_effect=[OperationalError(2013, 'Lost connection'), 5])
+    sessions = []
+
+    def daily_jobs(day, *, today):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT CONNECTION_ID(), IS_USED_LOCK('stats_pipeline_catalog')")
+            session, owner = cursor.fetchone()
+        assert owner == session
+        sessions.append(session)
+        return {'addon_count_public': count_first, 'collection_count_total': count_second}
+
+    monkeypatch.setattr(importer.tasks, '_get_daily_jobs', daily_jobs)
     sleep = Mock()
     monkeypatch.setattr(importer.time, 'sleep', sleep)
 
@@ -286,7 +422,43 @@ def test_catalog_retry_keeps_successful_point_in_time_counts(monkeypatch):
 
     count_first.assert_called_once()
     assert count_second.call_count == 2
+    assert len(set(sessions)) == 2
     sleep.assert_called_once_with(300)
     with connection.cursor() as cursor:
         cursor.execute('SELECT name, count FROM global_stats WHERE date=%s', [day])
         assert dict(cursor.fetchall()) == {'addon_count_public': 9, 'collection_count_total': 5}
+
+
+@pytest.mark.django_db
+def test_catalog_includes_point_in_time_totals_when_local_date_differs(monkeypatch):
+    class LocalDate(date):
+        @classmethod
+        def today(cls):
+            return cls.fromisoformat(DAY)
+
+    monkeypatch.setattr(tasks, 'datetime', SimpleNamespace(
+        date=LocalDate, datetime=datetime, timedelta=timedelta,
+    ))
+    monkeypatch.setattr(importer, 'utc_today', lambda: date.fromisoformat(NEXT_DAY))
+    write_totals = Mock()
+    monkeypatch.setattr(importer, 'write_totals', write_totals)
+
+    call_command('import_addon_stats', '--catalog-only')
+
+    day, jobs = write_totals.call_args[0]
+    assert day == date.fromisoformat(DAY)
+    assert {'addon_count_public', 'collection_count_private'} <= jobs.keys()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_catalog_does_not_retry_point_in_time_totals_after_midnight(monkeypatch):
+    today = date.fromisoformat(NEXT_DAY)
+    monkeypatch.setattr(importer, 'utc_today', Mock(side_effect=[today, today, today + timedelta(1)]))
+    monkeypatch.setattr(importer.time, 'sleep', Mock())
+    write_totals = Mock(side_effect=RuntimeError('temporary failure'))
+    monkeypatch.setattr(importer, 'write_totals', write_totals)
+
+    with pytest.raises(CommandError, match='point-in-time counts are no longer available'):
+        importer.write_catalog_totals()
+
+    write_totals.assert_called_once()

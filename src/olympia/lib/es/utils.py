@@ -1,12 +1,10 @@
 import datetime
 import os
 
-from contextlib import contextmanager
 from copy import deepcopy
 
 from django.conf import settings
 from django.core.management.base import CommandError
-from django.db import connection
 
 from elasticsearch import helpers
 
@@ -24,22 +22,6 @@ is_reindexing_amo = Reindexing.objects.is_reindexing_amo
 flag_reindexing_amo = Reindexing.objects.flag_reindexing_amo
 unflag_reindexing_amo = Reindexing.objects.unflag_reindexing_amo
 get_indices = Reindexing.objects.get_indices
-
-
-@contextmanager
-def stats_index_lock():
-    """Serialize stats imports and rebuilds on the writer database."""
-    name = f"atn_stats_index:{connection.settings_dict['NAME']}"[:64]
-    with connection.cursor() as cursor:
-        cursor.execute('SELECT GET_LOCK(%s, 0)', [name])
-        acquired, = cursor.fetchone()
-        if acquired is None:
-            raise CommandError('Could not acquire the stats index lock')
-        try:
-            yield acquired == 1
-        finally:
-            if acquired == 1:
-                cursor.execute('SELECT RELEASE_LOCK(%s)', [name])
 
 
 def index_objects(ids, model, extract_func, index=None, transforms=None,

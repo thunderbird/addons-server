@@ -268,7 +268,7 @@ aws cloudformation deploy --region us-west-2 \
   --template-file prod-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
 
-### Add-on statistics
+### Addon statistics
 
 The hourly production `update-addon-daily-users` schedule imports ready S3
 handoffs, indexes the imported days and recalculates their totals. The average
@@ -276,14 +276,54 @@ uses the writer and waits for all required days in the current 12-day window.
 Each phase is checkpointed by day and revision in EFS at
 `/var/addons/shared_storage/stats-pipeline/completed.json` so the next task can
 retry failed work. The independent 00:40 UTC `update-global-totals` job records
-point-in-time catalog counts.
+point-in-time catalog counts in UTC. ECS limits imports to two hours and
+catalog totals to 30 minutes.
 
-Before first deploying the importer, apply the IAM template above to allow
-the cron task to read `prod/atn/ready/` and `prod/atn/artifacts/`. The scheduled
-import starts with December 8, 2026, after the legacy consumer's last completed
-day. Use `manage import_addon_stats --dry-run` in the production cron task to
-verify pending files without writing to the database or checkpoint. An
-intentional correction to an earlier day can use an explicit `--first-day`.
+#### Move the schedules from EC2 to ECS
+
+1. Apply the IAM template above so the cron task can read `prod/atn/ready/`
+   and `prod/atn/artifacts/`. Schedule the transfer after the day's catalog
+   totals have run, with time to verify ECS before the next 00:40 UTC run.
+2. On `atn-admincron`, disable both legacy timers before pushing the importer
+   to the `production` branch. Let in-flight services finish. Confirm both
+   timers are disabled and neither service is running before deploying.
+
+   ```bash
+   sudo systemctl disable --now stats-atn.timer stats-atn-catalog.timer
+   systemctl is-enabled stats-atn.timer stats-atn-catalog.timer
+   systemctl is-active stats-atn.service stats-atn-catalog.service
+   ```
+
+3. Check `/home/centos/stats-state/completed.json` on `atn-admincron`. The
+   ECS import starts on December 8, 2026, after the legacy checkpoint through
+   December 7. Deploy from `production`. The workflow updates the schedules
+   after verifying the new task definitions and EFS access.
+4. Run `manage import_addon_stats --dry-run` in the production cron task to
+   verify pending files. Use `--validate-only --day=2026-12-07` to compare a
+   legacy import and roll back the comparison transaction. Check the first
+   successful ECS import, its search documents, totals and average daily users,
+   and the first ECS catalog run before retiring the old units.
+5. Archive the legacy checkpoint and the four `stats-atn` and `stats-atn-catalog`
+   unit files in `/etc/systemd/system`. Remove those unit files, run
+   `sudo systemctl daemon-reload`, and confirm that
+   `systemctl list-timers --all 'stats-atn*'` is empty. The old
+   `thunderbird-stats-atn:current` image can then be removed from `atn-admincron`.
+
+#### Correct a day or pause imports
+
+Use `manage import_addon_stats --day=YYYY-MM-DD --dry-run` to check a historical
+handoff. Run the command with that same `--day` to apply a revised handoff only
+for that date. The next scheduled import refreshes average daily users when
+the required dates are ready.
+
+To pause for rollback, disable `thunderbird-addons-prod-update-addon-daily-users`
+and `thunderbird-addons-prod-update-global-totals` in EventBridge Scheduler
+under the `thunderbird-addons-prod-cron` group in `us-west-2`. Wait for any
+running stats cron tasks to exit. Repeat the state check after an image rollback
+because the deployment workflow reconciles the schedules. Before re-enabling
+the legacy timers, reconcile the archived EC2 checkpoint with the completed
+revisions in the EFS checkpoint. A production deploy with the importer resumes
+the ECS schedules after the legacy timers are disabled and drained again.
 
 ### Deploy the stack and release images
 

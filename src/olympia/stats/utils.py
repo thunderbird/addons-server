@@ -1,4 +1,25 @@
+from contextlib import contextmanager
+
+from django.core.management.base import CommandError
+from django.db import connection
+
 from olympia.stats.models import ThemeUpdateCount, UpdateCount
+
+
+@contextmanager
+def stats_lock(operation):
+    """Coordinate with the legacy consumer on the writer's MySQL session."""
+    name = f'stats_pipeline_{operation}'
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT GET_LOCK(%s, 0)', [name])
+        acquired, = cursor.fetchone()
+        if acquired is None:
+            raise CommandError(f'Could not acquire the {name} lock')
+        try:
+            yield acquired == 1
+        finally:
+            if acquired == 1:
+                cursor.execute('SELECT RELEASE_LOCK(%s)', [name])
 
 
 def migrate_theme_update_count(lwt, static_theme, **kw):

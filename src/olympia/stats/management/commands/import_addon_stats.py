@@ -17,21 +17,23 @@ import boto3
 from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
-from django.db import DEFAULT_DB_ALIAS, connection, transaction
+from django.db import DEFAULT_DB_ALIAS, InterfaceError, OperationalError, connection, transaction
 
 from olympia.addons.cron import calculate_addon_average_daily_users
 from olympia.amo.celery import app
 from olympia.amo.models import use_primary_db
 from olympia.core import logger
-from olympia.lib.es.utils import is_reindexing_amo, stats_index_lock
+from olympia.lib.es.utils import is_reindexing_amo
 from olympia.stats import tasks
 from olympia.stats.models import UpdateCount
+from olympia.stats.utils import stats_lock
 
 
 log = logger.getLogger('z.stats')
 READY_PREFIX = 'prod/atn/ready/'
 GROUPS = {'app': 6, 'locale': 5, 'os': 5, 'status': 5, 'version': 5}
 FIELD_SEPARATOR = re.compile(r'[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00]')
+CONNECTION_ERRORS = (InterfaceError, OperationalError)
 
 
 def utc_today():
@@ -168,6 +170,8 @@ def write_totals(day, jobs, preserve_existing=False):
                 )
                 if cursor.fetchone() != (expected,):
                     raise RuntimeError(f'Failed to verify {name} on {day}')
+            except CONNECTION_ERRORS:
+                raise
             except Exception:
                 log.exception('Failed stats total %s on %s', name, day)
                 failures.append(name)
@@ -176,16 +180,21 @@ def write_totals(day, jobs, preserve_existing=False):
 
 
 def write_catalog_totals():
-    day = utc_today() - timedelta(days=1)
+    today = utc_today()
+    day = today - timedelta(days=1)
     for attempt in range(6):
-        if utc_today() != day + timedelta(days=1):
+        if utc_today() != today:
             raise CommandError(f'Catalog point-in-time counts are no longer available for {day}')
         try:
-            write_totals(day, tasks._get_daily_jobs(day), preserve_existing=True)
-            return
+            with stats_lock('catalog') as acquired:
+                if not acquired:
+                    raise CommandError('Another stats task owns the MySQL catalog lock')
+                write_totals(day, tasks._get_daily_jobs(day, today=today), preserve_existing=True)
+                return
         except Exception:
             if attempt == 5:
                 raise
+            connection.close()
             log.exception('Catalog totals for %s failed. Retrying in five minutes.', day)
             time.sleep(300)
 
@@ -218,6 +227,9 @@ def save_checkpoint(path, state):
 def attempt(errors, label, operation, *args):
     try:
         operation(*args)
+    except CONNECTION_ERRORS:
+        # Reconnect only after leaving the advisory lock's MySQL session.
+        raise
     except Exception:
         log.exception('Failed %s', label)
         errors.append(label)
@@ -225,16 +237,58 @@ def attempt(errors, label, operation, *args):
     return True
 
 
-def consume(s3, bucket, checkpoint, first_day, *, dry_run=False, validate_only=False):
+@contextmanager
+def import_lock():
+    with stats_lock('import') as acquired:
+        available = acquired and not is_reindexing_amo()
+        if not available:
+            log.warning('Deferring ATN stats while another import or rebuild is active')
+        yield available
+
+
+def consume_day(s3, bucket, manifest, checkpoint, state, errors, *, dry_run, validate_only):
+    day, revision = manifest['day'], manifest['revision']
+    progress = state['progress']
+    phase = progress.get(day, {})
+    if phase.get('revision') != revision:
+        phase = {'revision': revision}
+    if dry_run or validate_only or not phase.get('imported'):
+        if not attempt(
+            errors, f'import {day}', import_counts, s3, bucket, manifest, dry_run, validate_only,
+        ):
+            return False
+        if dry_run or validate_only:
+            log.info('Verified ATN handoff %s revision %s', day, revision)
+            return False
+        phase['imported'] = True
+        progress[day] = phase
+        state['average_pending'] = True
+        save_checkpoint(checkpoint, state)
+
+    for name, operation in (('index', index_counts), ('totals', write_metrics_totals)):
+        if not phase.get(name) and attempt(errors, f'{name} {day}', operation, day):
+            phase[name] = True
+            save_checkpoint(checkpoint, state)
+    if phase.get('index') and phase.get('totals'):
+        state['completed'][day] = revision
+        del progress[day]
+        save_checkpoint(checkpoint, state)
+        log.info('Completed ATN handoff %s revision %s', day, revision)
+    return True
+
+
+def consume(s3, bucket, checkpoint, first_day, *, only_day=None, dry_run=False, validate_only=False):
     try:
         state = json.loads(checkpoint.read_bytes())
     except FileNotFoundError:
         state = {'completed': {}}
-    completed, progress = state['completed'], state.setdefault('progress', {})
+    completed = state['completed']
+    state.setdefault('progress', {})
     errors, imported = [], set()
-    for key in ready_manifests(s3, bucket, first_day):
+    keys = (f'{READY_PREFIX}{only_day}.json',) if only_day else ready_manifests(s3, bucket, first_day)
+    for key in keys:
         try:
-            manifest = load_manifest(s3, bucket, key, first_day)
+            manifest = load_manifest(s3, bucket, key, only_day or first_day)
         except Exception:
             log.exception('Failed to read ready manifest %s', key)
             errors.append(key)
@@ -245,33 +299,22 @@ def consume(s3, bucket, checkpoint, first_day, *, dry_run=False, validate_only=F
         if not validate_only and completed.get(day) == revision:
             imported.add(day)
             continue
-        phase = progress.get(day, {})
-        if phase.get('revision') != revision:
-            phase = {'revision': revision}
-        if dry_run or validate_only or not phase.get('imported'):
-            if not attempt(
-                errors, f'import {day}', import_counts, s3, bucket, manifest, dry_run, validate_only,
-            ):
-                continue
-            if dry_run or validate_only:
-                log.info('Verified ATN handoff %s revision %s', day, revision)
-                continue
-            phase['imported'] = True
-            progress[day] = phase
-            state['average_pending'] = True
-            save_checkpoint(checkpoint, state)
-        imported.add(day)
-        for name, operation in (('index', index_counts), ('totals', write_metrics_totals)):
-            if not phase.get(name) and attempt(errors, f'{name} {day}', operation, day):
-                phase[name] = True
-                save_checkpoint(checkpoint, state)
-        if phase.get('index') and phase.get('totals'):
-            completed[day] = revision
-            del progress[day]
-            save_checkpoint(checkpoint, state)
-            log.info('Completed ATN handoff %s revision %s', day, revision)
+        try:
+            lock = nullcontext(True) if dry_run else import_lock()
+            with lock as available:
+                if not available:
+                    if only_day or validate_only:
+                        raise CommandError('Another stats import or rebuild is active')
+                    break
+                if consume_day(s3, bucket, manifest, checkpoint, state, errors,
+                               dry_run=dry_run, validate_only=validate_only):
+                    imported.add(day)
+        except CONNECTION_ERRORS:
+            connection.close()
+            log.exception('Database error while processing ATN stats for %s', day)
+            errors.append(f'database {day}')
 
-    if not (dry_run or validate_only) and state.get('average_pending'):
+    if not (dry_run or validate_only or only_day) and state.get('average_pending'):
         today = utc_today()
         day = max(first_day, today - timedelta(days=12))
         missing = []
@@ -281,10 +324,12 @@ def consume(s3, bucket, checkpoint, first_day, *, dry_run=False, validate_only=F
             day += timedelta(days=1)
         if missing:
             log.info('Average waits for required imports %s', ', '.join(missing))
-        elif attempt(errors, 'average daily users', write_average):
-            state['average_pending'] = False
-            save_checkpoint(checkpoint, state)
-            log.info('Updated average daily users')
+        else:
+            with import_lock() as available:
+                if available and attempt(errors, 'average daily users', write_average):
+                    state['average_pending'] = False
+                    save_checkpoint(checkpoint, state)
+                    log.info('Updated average daily users')
 
     if errors:
         raise CommandError(f'ATN stats operations failed: {", ".join(errors)}')
@@ -308,7 +353,7 @@ def job_lock(directory, name):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log.info('Another stats task owns the %s lock', name)
+            log.warning('Another stats task owns the %s lock', name)
             yield False
         else:
             yield True
@@ -319,8 +364,10 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--bucket', default=settings.ATN_STATS_HANDOFF_BUCKET)
-        parser.add_argument('--first-day', default=settings.ATN_STATS_HANDOFF_FIRST_DAY,
-                            type=date.fromisoformat)
+        days = parser.add_mutually_exclusive_group()
+        days.add_argument('--first-day', default=settings.ATN_STATS_HANDOFF_FIRST_DAY,
+                          type=date.fromisoformat)
+        days.add_argument('--day', type=date.fromisoformat, help='Process only this handoff date')
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument('--dry-run', action='store_true', help='Verify pending files only')
         mode.add_argument('--validate-only', action='store_true',
@@ -330,28 +377,27 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = options['dry_run']
+        validate_only = options['validate_only']
         catalog_only = options['catalog_only']
         if not dry_run and settings.READ_ONLY:
             raise CommandError('Stats processing requires a writable site')
-        bucket, first_day = options['bucket'], options['first_day']
-        if not catalog_only and (not bucket or not first_day):
-            raise CommandError('Stats import requires a bucket and first day')
+        bucket, first_day, only_day = options['bucket'], options['first_day'], options['day']
+        if catalog_only and only_day:
+            raise CommandError('--day applies to handoffs. Catalog totals are always for yesterday.')
+        if not catalog_only and (not bucket or not (first_day or only_day)):
+            raise CommandError('Stats import requires a bucket and a date')
         directory = Path(settings.SHARED_STORAGE) / 'stats-pipeline'
         operation = 'catalog' if catalog_only else 'import'
         lock = nullcontext(True) if dry_run else job_lock(directory, operation)
-        with lock as acquired:
+        with lock as acquired, use_primary_db():
             if not acquired:
+                if catalog_only or only_day or validate_only:
+                    raise CommandError(f'Another stats task owns the {operation} lock')
                 return
             if catalog_only:
-                with use_primary_db():
-                    write_catalog_totals()
+                write_catalog_totals()
             else:
-                index_lock = nullcontext(True) if dry_run else stats_index_lock()
-                with use_primary_db(), index_lock as can_import:
-                    if not can_import or (not dry_run and is_reindexing_amo()):
-                        log.info('Deferring the stats import while a rebuild is active')
-                        return
-                    s3 = boto3.client('s3', region_name='us-west-2')
-                    with synchronous_tasks():
-                        consume(s3, bucket, directory / 'completed.json', first_day,
-                                dry_run=dry_run, validate_only=options['validate_only'])
+                s3 = boto3.client('s3', region_name='us-west-2')
+                with synchronous_tasks():
+                    consume(s3, bucket, directory / 'completed.json', first_day, only_day=only_day,
+                            dry_run=dry_run, validate_only=validate_only)

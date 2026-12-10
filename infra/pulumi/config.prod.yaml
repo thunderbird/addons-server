@@ -450,18 +450,26 @@ resources:
       - cron
       - add_latest_appversion
       description: Add latest application versions
-    # Keep these management commands available when rolling back the ECS image.
     update-global-totals:
       schedule_expression: cron(40 0 * * ? *)
       command:
-      - manage
-      - cron
-      - update_global_totals
+      - /usr/bin/timeout
+      - --verbose
+      - --kill-after=30s
+      - 30m
+      - python3
+      - manage.py
+      - import_addon_stats
+      - --catalog-only
       description: Record yesterday's point-in-time catalog totals
     update-addon-daily-users:
       schedule_expression: cron(20 * * * ? *)
       command:
-      - manage
-      - cron
-      - update_addon_average_daily_users
+      - /usr/bin/timeout
+      - --verbose
+      - --kill-after=30s
+      - 2h
+      - python3
+      - manage.py
+      - import_addon_stats
       description: Import ready stats and refresh addon average daily users

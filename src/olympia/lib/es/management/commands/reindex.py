@@ -15,9 +15,10 @@ from olympia.amo.celery import task
 from olympia.amo.models import use_primary_db
 from olympia.amo.search import get_es
 from olympia.lib.es.utils import (
-    flag_reindexing_amo, is_reindexing_amo, stats_index_lock, timestamp_index,
+    flag_reindexing_amo, is_reindexing_amo, timestamp_index,
     unflag_reindexing_amo)
 from olympia.stats import search as stats_search
+from olympia.stats.utils import stats_lock
 
 
 logger = olympia.core.logger.getLogger('z.elasticsearch')
@@ -126,7 +127,7 @@ class Command(BaseCommand):
     def handle(self, *args, **kwargs):
         modules = get_modules(with_stats=kwargs.get('with_stats', False))
         if stats_search in modules.values():
-            with use_primary_db(), stats_index_lock() as acquired:
+            with use_primary_db(), stats_lock('import') as acquired:
                 if not acquired:
                     raise CommandError('A stats import or rebuild is already running')
                 self.reindex(modules, **kwargs)
