@@ -1638,15 +1638,15 @@ def main():
             ]
         )
 
-        cron_task_args = dict(
-            cpu="512",  # 0.5 vCPU - probably sufficient for management commands
-            memory="1024",  # 1 GB
-            network_mode="awsvpc",
-            requires_compatibilities=["FARGATE"],
-            execution_role_arn=cron_execution_role.arn,
-            task_role_arn=cron_task_role.arn,
-            container_definitions=cron_container_def,
-            volumes=[
+        cron_task_args = {
+            "cpu": "512",  # 0.5 vCPU - probably sufficient for management commands
+            "memory": "1024",  # 1 GB
+            "network_mode": "awsvpc",
+            "requires_compatibilities": ["FARGATE"],
+            "execution_role_arn": cron_execution_role.arn,
+            "task_role_arn": cron_task_role.arn,
+            "container_definitions": cron_container_def,
+            "volumes": [
                 aws.ecs.TaskDefinitionVolumeArgs(
                     name="addons-efs",
                     efs_volume_configuration=aws.ecs.TaskDefinitionVolumeEfsVolumeConfigurationArgs(
@@ -1663,8 +1663,8 @@ def main():
                     ),
                 )
             ],
-            tags=project.common_tags,
-            opts=pulumi.ResourceOptions(
+            "tags": project.common_tags,
+            "opts": pulumi.ResourceOptions(
                 depends_on=[
                     *network_routes,
                     *backend_rules,
@@ -1677,7 +1677,7 @@ def main():
                 if prod
                 else efs_mount_targets or None,
             ),
-        )
+        }
         cron_name = f"{project.name_prefix}-cron"
         cron_task_definition = aws.ecs.TaskDefinition(
             cron_name,
