@@ -63,6 +63,17 @@ Resources:
             Action: s3:GetObject
             Resource: !Sub arn:${AWS::Partition}:s3:::versioncheck-athena-results/amo_stats/*
           - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}
+            Condition:
+              StringEquals:
+                s3:prefix: prod/atn/ready/
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}/prod/atn/ready/*
+              - !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}/prod/atn/artifacts/*
+          - Effect: Allow
             Action: ecs:RunTask
             Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-prod-cron:*
             Condition:

@@ -129,6 +129,25 @@ def data_access(project, role_name, role_type, config, access_point, writable):
         f":file-system/{config['filesystem_id']}"
     )
     bucket_arn = f"arn:aws:s3:::{config['stats_bucket']}"
+    handoff_access = []
+    if role_type == "cron":
+        handoff_bucket = f"arn:aws:s3:::{config['stats_handoff']['bucket']}"
+        handoff_access = [
+            {
+                "Effect": "Allow",
+                "Action": "s3:ListBucket",
+                "Resource": handoff_bucket,
+                "Condition": {"StringEquals": {"s3:prefix": "prod/atn/ready/"}},
+            },
+            {
+                "Effect": "Allow",
+                "Action": "s3:GetObject",
+                "Resource": [
+                    f"{handoff_bucket}/prod/atn/ready/*",
+                    f"{handoff_bucket}/prod/atn/artifacts/*",
+                ],
+            },
+        ]
     efs_actions = ["elasticfilesystem:ClientMount"]
     if writable:
         efs_actions.append("elasticfilesystem:ClientWrite")
@@ -172,6 +191,7 @@ def data_access(project, role_name, role_type, config, access_point, writable):
                             "Action": "s3:GetObject",
                             "Resource": f"{bucket_arn}/amo_stats/*",
                         },
+                        *handoff_access,
                     ],
                 }
             )

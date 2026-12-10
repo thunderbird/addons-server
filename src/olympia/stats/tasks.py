@@ -1,6 +1,6 @@
 import datetime
 
-from django.db import connection
+from django.db import DEFAULT_DB_ALIAS, connection
 from django.db.models import Max, Sum
 
 import six
@@ -56,14 +56,15 @@ def update_global_totals(job, date, **kw):
         cursor.close()
 
 
-def _get_daily_jobs(date=None):
+def _get_daily_jobs(date=None, *, today=None):
     """Return a dictionary of statistics queries.
 
     If a date is specified and applies to the job it will be used.  Otherwise
-    the date will default to the previous day.
+    the date defaults to yesterday. Scheduled imports supply their UTC date.
     """
+    yesterday = (today or datetime.date.today()) - datetime.timedelta(days=1)
     if not date:
-        date = datetime.date.today() - datetime.timedelta(days=1)
+        date = yesterday
 
     # Passing through a datetime would not generate an error,
     # but would pass and give incorrect values.
@@ -117,7 +118,7 @@ def _get_daily_jobs(date=None):
     # If we're processing today's stats, we'll do some extras.  We don't do
     # these for re-processed stats because they change over time (eg. add-ons
     # move from sandbox -> public
-    if date == (datetime.date.today() - datetime.timedelta(days=1)):
+    if date == yesterday:
         stats.update({
             'addon_count_nominated': Addon.objects.filter(
                 created__lte=date, status=amo.STATUS_NOMINATED,
@@ -162,10 +163,15 @@ def _get_metrics_jobs(date=None):
 
 @task
 def index_update_counts(ids, index=None, **kw):
-    index = index or search.get_alias()
-
     es = amo_search.get_es()
     qs = UpdateCount.objects.filter(id__in=ids)
+    alias = search.get_alias()
+    if index and index != alias:
+        # A rebuild selected these IDs on the writer. The replica may still
+        # have the old rows if an import just committed.
+        qs = qs.using(DEFAULT_DB_ALIAS)
+    index = index or alias
+
     if qs.exists():
         log.info('Indexing %s updates for %s.' % (qs.count(), qs[0].date))
     data = []

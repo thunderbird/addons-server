@@ -7,8 +7,8 @@ class ReindexingManager(models.Manager):
 
     def _flag_reindexing(self, site, new_index, old_index, alias):
         """Flag the database for a reindex on the given site."""
-        if self._is_reindexing(site):
-            return  # Already flagged.
+        if self._is_reindexing(site, alias=alias):
+            return  # This alias is already flagged.
 
         return self.create(new_index=new_index,
                            old_index=old_index,
@@ -19,21 +19,21 @@ class ReindexingManager(models.Manager):
         """Flag the database for an AMO reindex."""
         return self._flag_reindexing('amo', new_index, old_index, alias)
 
-    def _unflag_reindexing(self, site):
+    def _unflag_reindexing(self, site, **filters):
         """Unflag the database for a reindex on the given site."""
-        self.filter(site=site).delete()
+        self.filter(site=site, **filters).delete()
 
-    def unflag_reindexing_amo(self):
+    def unflag_reindexing_amo(self, **filters):
         """Unflag the database for an AMO reindex."""
-        self._unflag_reindexing('amo')
+        self._unflag_reindexing('amo', **filters)
 
-    def _is_reindexing(self, site):
+    def _is_reindexing(self, site, **filters):
         """Return True if a reindexing is occurring for the given site."""
-        return self.filter(site=site).exists()
+        return self.filter(site=site, **filters).exists()
 
-    def is_reindexing_amo(self):
+    def is_reindexing_amo(self, **filters):
         """Return True if a reindexing is occurring on AMO."""
-        return self._is_reindexing('amo')
+        return self._is_reindexing('amo', **filters)
 
     def get_indices(self, index):
         """Return the indices associated with an alias.

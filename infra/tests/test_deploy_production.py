@@ -33,15 +33,13 @@ class ApplyPlanTests(unittest.TestCase):
                     side_effect=RuntimeError("Superseded release"),
                 ),
             ):
-                on_apply = Mock()
                 with self.assertRaisesRegex(RuntimeError, message):
-                    deploy.apply_plan("Test release", on_apply=on_apply)
+                    deploy.apply_plan("Test release")
 
-                on_apply.assert_not_called()
                 pulumi.assert_called_once()
                 self.assertEqual(pulumi.call_args.args[0], "preview")
 
-    def test_apply_hook_runs_after_the_branch_check_and_before_up(self):
+    def test_branch_check_runs_between_preview_and_up(self):
         operations = Mock()
         operations.pulumi.side_effect = ['{"steps": []}', ""]
         with (
@@ -49,13 +47,33 @@ class ApplyPlanTests(unittest.TestCase):
             patch.object(deploy, "pulumi", operations.pulumi),
             patch.object(deploy, "assert_current_branch", operations.check_branch),
         ):
-            deploy.apply_plan("Test release", on_apply=operations.on_apply)
+            deploy.apply_plan("Test release")
 
-        preview, check_branch, on_apply, up = operations.mock_calls
+        preview, check_branch, up = operations.mock_calls
         self.assertEqual(preview.args[0], "preview")
         self.assertEqual(check_branch, call.check_branch())
-        self.assertEqual(on_apply, call.on_apply())
         self.assertEqual(up.args[0], "up")
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_maintenance_check_skips_missing_and_disabled_schedules(self):
+        missing = subprocess.CalledProcessError(
+            254, ["aws"], stderr="(ResourceNotFoundException)"
+        )
+        with patch.object(
+            deploy, "get_schedule", side_effect=[missing, {"State": "DISABLED"}]
+        ):
+            self.assertFalse(deploy.any_schedule_enabled(["new", "paused"]))
+
+    def test_maintenance_check_surfaces_unexpected_aws_errors(self):
+        denied = subprocess.CalledProcessError(
+            254, ["aws"], stderr="(AccessDeniedException)"
+        )
+        with patch.object(deploy, "get_schedule", side_effect=denied):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                deploy.any_schedule_enabled(["stats"])
+
+        self.assertIs(error.exception, denied)
 
 
 class ProductionReleaseTests(unittest.TestCase):
@@ -65,7 +83,7 @@ class ProductionReleaseTests(unittest.TestCase):
     def setUp(self):
         patches = ExitStack()
         self.addCleanup(patches.close)
-        config = {
+        self.config = {
             "deployment": {
                 "servicesEnabled": True,
                 "workersEnabled": True,
@@ -75,13 +93,19 @@ class ProductionReleaseTests(unittest.TestCase):
             "resources": {
                 "tb:autoscale:EcsServiceAutoscaler": {"web": {"min_capacity": 2}},
                 "aws:ecs:Service": {"search": {"desired_count": 2}},
+                "aws:scheduler:ScheduledTasks": {"update-global-totals": {}},
             },
         }
+        self.resources = self.config["resources"]
         config_path = patches.enter_context(patch.object(deploy, "Path"))
-        config_path.return_value.read_text.return_value = json.dumps(config)
+        config_path.return_value.read_text.side_effect = lambda: json.dumps(self.config)
         patches.enter_context(
             patch.dict(
-                os.environ, {"APPLY": "true", "RELEASE_IMAGE_DIGEST": self.candidate}
+                os.environ,
+                {
+                    "APPLY": "true",
+                    "RELEASE_IMAGE_DIGEST": self.candidate,
+                },
             )
         )
         self.operations = Mock()
@@ -93,6 +117,7 @@ class ProductionReleaseTests(unittest.TestCase):
                 "check_storage",
                 "verify_public_search",
                 "verify_schedules",
+                "aws",
             )
         }
         patches.enter_context(
@@ -103,23 +128,31 @@ class ProductionReleaseTests(unittest.TestCase):
                 check_image=Mock(),
                 pulumi=Mock(),
                 services_below_minimum=Mock(return_value=[]),
-                aws=Mock(),
                 **functions,
             )
         )
         self.operations.verify_public_search.return_value = None
         self.plan_images = []
-
-    def record_plan_image(self, *_args, on_apply=None, **_kwargs):
-        self.plan_images.append(os.environ["ATN_PROD_IMAGE_DIGEST"])
-        if on_apply:
-            on_apply()
-
-    def test_rollout_keeps_new_task_definitions_and_services_in_one_plan(self):
         self.operations.apply_plan.side_effect = self.record_plan_image
 
+    def record_plan_image(self, *_args, **_kwargs):
+        self.plan_images.append(os.environ["ATN_PROD_IMAGE_DIGEST"])
+
+    def test_preview_uses_the_released_image(self):
+        with patch.dict(os.environ, {"APPLY": "false", "RELEASE_IMAGE_DIGEST": ""}):
+            deploy.main()
+
+        deploy.check_image.assert_called_once_with(self.released)
+        self.operations.apply_plan.assert_called_once_with(
+            "Production infrastructure preview", apply=False
+        )
+        self.assertEqual(self.plan_images, [self.released])
+        self.operations.aws.assert_not_called()
+
+    def test_rollout_keeps_new_task_definitions_and_services_in_one_plan(self):
         deploy.main()
 
+        deploy.check_image.assert_called_once_with(self.candidate)
         calls = self.operations.mock_calls
         self.assertEqual(calls[0].args[1:], ("--exclude", deploy.SCHEDULE_TARGET))
         self.assertEqual(calls[1].args[0], self.candidate)
@@ -136,40 +169,68 @@ class ProductionReleaseTests(unittest.TestCase):
                 "verify_public_search",
                 "apply_plan",
                 "verify_schedules",
+                "aws",
             ],
         )
         self.assertEqual(self.plan_images, [self.candidate, self.candidate])
+        self.operations.aws.assert_called_once_with(
+            "ssm",
+            "put-parameter",
+            "--name",
+            deploy.PARAMETER,
+            "--type",
+            "String",
+            "--value",
+            self.candidate,
+            "--overwrite",
+        )
 
-    def test_failed_combined_apply_restores_released_image_and_cron(self):
+    def test_failed_application_apply_stops_the_release(self):
         failure = subprocess.CalledProcessError(1, ["pulumi", "up"])
-
-        def fail_first_apply(*args, **kwargs):
-            self.record_plan_image(*args, **kwargs)
-            if len(self.plan_images) == 1:
-                raise failure
-
-        self.operations.apply_plan.side_effect = fail_first_apply
+        self.operations.apply_plan.side_effect = failure
 
         with self.assertRaises(subprocess.CalledProcessError) as error:
             deploy.main()
 
         self.assertIs(error.exception, failure)
-        calls = self.operations.mock_calls
-        self.assertEqual(calls[0].args[1:], ("--exclude", deploy.SCHEDULE_TARGET))
-        self.assertEqual(calls[1].args[1:], deploy.RELEASE_TARGETS)
-        self.assertEqual(calls[1].kwargs, {"rollback": True})
-        self.assertEqual(calls[2].args[0], self.released)
-        self.assertEqual(calls[3].args[1:], ("--target", deploy.SCHEDULE_TARGET))
-        self.assertEqual(calls[3].kwargs, {"rollback": True})
         self.assertEqual(
-            self.plan_images, [self.candidate, self.released, self.released]
+            self.operations.mock_calls,
+            [
+                call.apply_plan(
+                    "Production application and infrastructure",
+                    "--exclude",
+                    deploy.SCHEDULE_TARGET,
+                ),
+            ],
         )
 
-    def test_rejected_plan_ends_before_any_rollback(self):
-        self.operations.apply_plan.side_effect = RuntimeError("Superseded release")
+    def test_failed_schedule_check_leaves_the_released_digest_unmodified(self):
+        failure = RuntimeError("Failed to verify candidate schedules")
+        self.operations.verify_schedules.side_effect = failure
 
-        with self.assertRaisesRegex(RuntimeError, "Superseded release"):
+        with self.assertRaises(RuntimeError) as error:
             deploy.main()
 
-        self.operations.apply_plan.assert_called_once()
-        self.operations.verify_services.assert_not_called()
+        self.assertIs(error.exception, failure)
+        self.assertEqual(self.plan_images, [self.candidate, self.candidate])
+        self.operations.verify_services.assert_called_once()
+        self.operations.aws.assert_not_called()
+
+    def test_maintenance_pauses_schedules_before_deploying_the_candidate(self):
+        self.config["deployment"].update(workersEnabled=False, schedulesEnabled=False)
+
+        with patch.object(deploy, "get_schedule", return_value={"State": "ENABLED"}):
+            deploy.main()
+
+        self.assertEqual(
+            self.operations.mock_calls[:2],
+            [
+                call.apply_plan(
+                    "Pause production schedules", "--target", deploy.SCHEDULE_TARGET
+                ),
+                call.verify_schedules(self.resources, self.released, enabled=False),
+            ],
+        )
+        self.assertEqual(
+            self.plan_images, [self.released, self.candidate, self.candidate]
+        )

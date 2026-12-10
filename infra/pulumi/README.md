@@ -268,6 +268,68 @@ aws cloudformation deploy --region us-west-2 \
   --template-file prod-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
 
+### Addon statistics
+
+The hourly production `update-addon-daily-users` schedule imports ready S3
+handoffs, indexes the imported days and recalculates their totals. The average
+uses the writer and waits for all required days in the current 12-day window.
+Each phase is checkpointed by day and revision in EFS at
+`/var/addons/shared_storage/stats-pipeline/completed.json` so the next task can
+retry failed work. The independent 00:40 UTC `update-global-totals` job records
+point-in-time catalog counts in UTC. The scheduled commands time out after
+two hours for imports and 30 minutes for catalog totals.
+
+#### Move the schedules from EC2 to ECS
+
+1. Apply the IAM template above so the cron task can read `prod/atn/ready/`
+   and `prod/atn/artifacts/`. Schedule the transfer after the day's catalog
+   totals have run, with time to verify ECS before the next 00:40 UTC run.
+2. On `atn-admincron`, disable both legacy timers before pushing the importer
+   to the `production` branch. Let in-flight services finish. Confirm both
+   timers are disabled and neither service is running before deploying.
+
+   ```bash
+   sudo systemctl disable --now stats-atn.timer stats-atn-catalog.timer
+   systemctl is-enabled stats-atn.timer stats-atn-catalog.timer
+   systemctl is-active stats-atn.service stats-atn-catalog.service
+   ```
+
+3. Check `/home/centos/stats-state/completed.json` on `atn-admincron`. The
+   ECS import starts on December 8, 2026, after the legacy checkpoint through
+   December 7. Deploy from `production`. The workflow updates the schedules
+   after verifying the new task definitions and EFS access.
+4. Run `manage import_addon_stats --dry-run` in the production cron task to
+   verify pending files. Use `--validate-only --day=2026-12-07` to compare a
+   legacy import and roll back the comparison transaction. Check the first
+   successful ECS import, its search documents, totals and average daily users,
+   and the first ECS catalog run before retiring the old units.
+5. Archive the legacy checkpoint and the four `stats-atn` and `stats-atn-catalog`
+   unit files in `/etc/systemd/system`. Remove those unit files, run
+   `sudo systemctl daemon-reload`, and confirm that
+   `systemctl list-timers --all 'stats-atn*'` is empty. The old
+   `thunderbird-stats-atn:current` image can then be removed from `atn-admincron`.
+
+#### Correct a day or pause imports
+
+Use `manage import_addon_stats --day=YYYY-MM-DD --dry-run` to check a historical
+handoff. Run the command with that same `--day` to apply a revised handoff only
+for that date. The next scheduled import refreshes average daily users when
+the required dates are ready.
+
+If an interrupted stats rebuild leaves its flag set, confirm that its queued
+and running tasks have cleared before rerunning
+`manage reindex --with-stats --force`. Imports resume after the stats alias
+switches.
+
+To pause imports, disable `thunderbird-addons-prod-update-addon-daily-users`
+and `thunderbird-addons-prod-update-global-totals` in EventBridge Scheduler
+under the `thunderbird-addons-prod-cron` group in `us-west-2`. Wait for any
+running stats cron tasks to exit. A successful production deploy reconciles
+the schedules, including those paused manually. Before re-enabling
+the legacy timers, reconcile the archived EC2 checkpoint with the completed
+revisions in the EFS checkpoint. A production deploy with the importer resumes
+the ECS schedules after the legacy timers are disabled and drained again.
+
 ### Deploy the stack and release images
 
 Each push to `production` builds a new image, pushes it to the existing production ECR
@@ -283,18 +345,12 @@ for ECS stability and verifies the search task's write mode.
 
 The release applies infrastructure, ECS task definitions and services in one
 saved Pulumi plan. It updates cron schedules after the ECS and EFS checks.
-On rollback, the workflow restores the previous image using the current
-infrastructure configuration, including any newly dedicated task definitions.
-A failed apply can also block the targeted rollback if an ECS resource needs
-new infrastructure that was never created. Check the running ECS task
-definitions and schedule revisions if rollback fails.
 
 The workflow records the image digest in Parameter Store after ECS, EFS, cron
-and search verification. It uses that digest for previews and to restore the
-previous image if a rollout fails. A connection, rate limit, or gateway error
-in the search probe fails the workflow with the running digest recorded. A manual
-dispatch previews by default. Choose `apply` to build and deploy from
-`production`.
+and search verification. It uses that digest for subsequent previews. A
+connection, rate limit, or gateway error in the search probe fails the workflow
+with the running digest recorded. A manual dispatch previews by default.
+Choose `apply` to build and deploy from `production`.
 
 ### Rehearsal and cutover settings
 
