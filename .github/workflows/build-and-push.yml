@@ -175,6 +175,7 @@ jobs:
         env:
           PULUMI_ACCESS_TOKEN: ${{ steps.pulumi-auth.outputs.pulumi-access-token }}
           PULUMI_EXPERIMENTAL: "true"  # Needed for 'up --plan'.
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           # Only release resources in the stage stack. It also owns rules in the shared VPC.
           prefix='urn:pulumi:stage::thunderbird-addons::'

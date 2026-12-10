@@ -720,6 +720,10 @@ function bind_viewer(nodes) {
             $old_wrapper.load($link.attr('href').replace('/file/', '/fragment/') + ' #content-wrapper',
                 function(response, status, xhr) {
                     self.nodes.$thinking.hide();
+                    if (xhr.status === 202) {
+                        window.location.assign($link.attr('href'));
+                        return;
+                    }
                     /* Cope with an error a little more nicely. */
                     if (status != 'error') {
                         $(this).children().unwrap();
@@ -988,43 +992,50 @@ function bind_viewer(nodes) {
 var viewer = null;
 $(document).ready(function() {
     var nodes = { root: '#file-viewer', files: '#files', thinking: '#thinking', commands: '#commands' };
-    function poll_file_extraction() {
-        $.getJSON($('#extracting').attr('data-url'), function(json) {
-            if (json && json.status) {
-                $('#file-viewer').load(window.location.pathname + '?full=yes' + ' #file-viewer', function() {
-                    $(this).children().unwrap();
-                    viewer = bind_viewer(nodes);
-                    viewer.selected(viewer.nodes.$files.find('a.selected'));
-                    viewer.compute($('#content-wrapper'));
-                });
-            } else if (json) {
-                var errors = false;
+    var $extracting = $('#extracting'),
+        extractionDeadline = Date.now() + 5 * 60 * 1000;
 
-                $.each(json.msg, function(k) {
-                    if (json.msg[k] !== null) {
-                        errors = true;
+    function showExtractionError(message) {
+        $extracting.hide();
+        $('#extraction-error').removeClass('js-hidden').find('p').text(message);
+    }
 
-                        // The box isn't visible / created if there are errors
-                        // so we have to create the notification-box ourselves.
-                        $('#validating').after($('<div>', {
-                            'class': 'notification-box error',
-                            'text': json.msg[k]
-                        }));
-                    }
-                });
-                if (errors) {
-                    $('.notification-box .error').show();
-                    $('#extracting').hide();
-                } else {
-                    setTimeout(poll_file_extraction, 2000);
-                }
+    function retryExtractionPoll() {
+        if (Date.now() >= extractionDeadline) {
+            showExtractionError($extracting.attr('data-timeout-message'));
+        } else {
+            setTimeout(pollFileExtraction, 2000);
+        }
+    }
+
+    function pollFileExtraction() {
+        $.ajax({
+            url: $extracting.attr('data-url'),
+            dataType: 'json',
+            timeout: 10000
+        }).done(function(data) {
+            if (data && data.status) {
+                window.location.reload();
+                return;
+            }
+            var errors = $.grep(data && data.msg || [], function(message) { return !!message; });
+            if (errors.length) {
+                showExtractionError(errors.join(' '));
+            } else {
+                retryExtractionPoll();
+            }
+        }).fail(function(xhr) {
+            if (xhr.status === 403 || xhr.status === 404) {
+                showExtractionError($extracting.attr('data-request-error-message'));
+            } else {
+                retryExtractionPoll();
             }
         });
     }
 
-    if ($('#extracting').length) {
-        poll_file_extraction();
-    } else if ($('#file-viewer').length) {
+    if ($extracting.length) {
+        pollFileExtraction();
+    } else if ($('#file-viewer').length && !$('#extraction-error').length) {
         viewer = bind_viewer(nodes);
         viewer.selected(viewer.nodes.$files.find('a.selected'));
         viewer.compute($('#content-wrapper'));

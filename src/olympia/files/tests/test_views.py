@@ -2,15 +2,16 @@
 import json
 import os
 import shutil
+import zipfile
 
 from django.conf import settings
 from django.core.cache import cache
 from django.test.utils import override_settings
 from django.utils.encoding import force_text
-from django.utils.http import http_date, quote_etag
 
 import six
 
+from kombu.exceptions import OperationalError
 from mock import patch
 from pyquery import PyQuery as pq
 from six.moves.urllib_parse import urlparse
@@ -21,7 +22,7 @@ from olympia.amo.tests import TestCase, version_factory
 from olympia.amo.urlresolvers import reverse
 from olympia.files.file_viewer import DiffHelper, FileViewer
 from olympia.files.models import File
-from olympia.lib.cache import Message
+from olympia.files.tasks import PREPARATION_TIMEOUT, prepare_file_viewer
 from olympia.users.models import UserProfile
 
 
@@ -161,8 +162,16 @@ class FilesBase(object):
         self.file_viewer.extract()
         self.check_urls(403)
 
+    def prepare_viewer(self):
+        viewers = ((self.file_viewer.left, self.file_viewer.right)
+                   if isinstance(self.file_viewer, DiffHelper)
+                   else (self.file_viewer,))
+        for viewer in viewers:
+            viewer.prepare()
+            assert viewer.load_index()
+
     def test_poll_extracted(self):
-        self.file_viewer.extract()
+        self.prepare_viewer()
         res = self.client.get(self.poll_url())
         assert res.status_code == 200
         assert json.loads(res.content)['status']
@@ -178,28 +187,44 @@ class FilesBase(object):
         assert res.status_code == 403
 
     def test_content_headers(self):
-        self.file_viewer.extract()
+        self.prepare_viewer()
         res = self.client.get(self.file_url('install.js'))
         assert 'etag' in res._headers
         assert 'last-modified' in res._headers
+        assert 'private' in res['Cache-Control']
 
     def test_content_headers_etag(self):
-        self.file_viewer.extract()
-        self.file_viewer.select('install.js')
-        obj = getattr(self.file_viewer, 'left', self.file_viewer)
-        etag = quote_etag(obj.selected.get('sha256'))
-        res = self.client.get(self.file_url('install.js'),
-                              HTTP_IF_NONE_MATCH=etag)
+        self.prepare_viewer()
+        url = self.file_url('install.js')
+        etag = self.client.get(url)['ETag']
+        res = self.client.get(url, HTTP_IF_NONE_MATCH=etag)
         assert res.status_code == 304
 
+    def test_etag_changes_when_archive_is_replaced(self):
+        self.prepare_viewer()
+        url = self.file_url('install.js')
+        etag = self.client.get(url)['ETag']
+        viewer = getattr(self.file_viewer, 'right', self.file_viewer)
+        file_ = viewer.file
+        with zipfile.ZipFile(file_.current_file_path, 'a') as archive:
+            archive.writestr('new-file.js', '// changed tree')
+        file_.update(hash=file_.generate_hash())
+        FileViewer(file_).prepare()
+
+        response = self.client.get(url, HTTP_IF_NONE_MATCH=etag)
+        assert response.status_code == 200
+        assert response['ETag'] != etag
+
     def test_content_headers_if_modified(self):
-        self.file_viewer.extract()
-        self.file_viewer.select('install.js')
-        obj = getattr(self.file_viewer, 'left', self.file_viewer)
-        date = http_date(obj.selected.get('modified'))
-        res = self.client.get(self.file_url('install.js'),
-                              HTTP_IF_MODIFIED_SINCE=date)
+        self.prepare_viewer()
+        url = self.file_url('install.js')
+        date = self.client.get(url)['Last-Modified']
+        res = self.client.get(url, HTTP_IF_MODIFIED_SINCE=date)
         assert res.status_code == 304
+
+    def test_invalid_comparison_form_redirects(self):
+        url = self.file_url()
+        self.assert3xx(self.client.post(url, {'left': 'missing'}), url)
 
     def test_file_header(self):
         self.file_viewer.extract()
@@ -383,6 +408,19 @@ class FilesBase(object):
 class TestFileViewer(FilesBase, TestCase):
     fixtures = ['base/addon_3615', 'base/users']
 
+    def test_background_job_prepares_extraction_and_index(self):
+        prepare_file_viewer(self.file.pk, self.file_viewer.archive_key)
+        assert self.file_viewer.is_extracted()
+        assert self.file_viewer.load_index()
+        assert not_binary in self.file_viewer.get_files()
+
+    def test_background_job_retries_when_shared_lock_is_taken(self):
+        with patch.object(FileViewer, 'prepare', side_effect=[False, True]) as prepare:
+            result = prepare_file_viewer.apply(
+                args=(self.file.pk, self.file_viewer.archive_key), throw=False)
+        assert result.successful()
+        assert prepare.call_count == 2
+
     def poll_url(self):
         return reverse('files.poll', args=[self.file.pk])
 
@@ -423,11 +461,10 @@ class TestFileViewer(FilesBase, TestCase):
 
     def test_content_xss(self):
         self.file_viewer.extract()
-        for name in ['file.txt', 'file.html', 'file.htm']:
-            # If you are adding files, you need to clear out the memcache
-            # file listing.
-            cache.delete(self.file_viewer._cache_key())
+        names = ['file.txt', 'file.html', 'file.htm']
+        for name in names:
             self.add_file(name, '<script>alert("foo")</script>')
+        for name in names:
             res = self.client.get(self.file_url(name))
             doc = pq(res.content)
             # Note: this is text, not a DOM element, so escaped correctly.
@@ -478,14 +515,14 @@ class TestFileViewer(FilesBase, TestCase):
         assert res.status_code == 403
 
     def test_serve_get_token(self):
-        self.file_viewer.extract()
+        self.file_viewer.prepare()
         res = self.client.get(self.files_redirect(binary))
         assert res.status_code == 302
         url = res['Location']
         assert urlparse(url).query.startswith('token=')
 
     def test_memcache_goes_bye_bye(self):
-        self.file_viewer.extract()
+        self.file_viewer.prepare()
         res = self.client.get(self.files_redirect(binary))
         url = res['Location']
         res = self.client.get(url)
@@ -498,11 +535,20 @@ class TestFileViewer(FilesBase, TestCase):
         assert res.status_code == 403
 
     def test_bounce(self):
-        self.file_viewer.extract()
+        self.file_viewer.prepare()
         res = self.client.get(self.files_redirect(binary), follow=True)
         assert res.status_code == 200
         assert res[settings.XSENDFILE_HEADER] == (
             self.file_viewer.get_files().get(binary)['full'])
+
+    def test_serve_missing_file_with_valid_token(self):
+        self.file_viewer.prepare()
+        res = self.client.get(self.files_redirect('missing.js'), follow=True)
+        assert res.status_code == 404
+
+    def test_cold_download_redirects_to_viewer(self):
+        response = self.client.get(self.files_redirect(binary))
+        self.assert3xx(response, self.file_url(binary))
 
     @patch.object(settings, 'FILE_VIEWER_SIZE_LIMIT', 5)
     def test_file_size(self):
@@ -512,13 +558,70 @@ class TestFileViewer(FilesBase, TestCase):
         assert doc('.error').text().startswith('File size is')
 
     def test_poll_failed(self):
-        msg = Message('file-viewer:%s' % self.file_viewer)
+        msg = self.file_viewer.preparation_message()
         msg.save('I like cheese.')
-        res = self.client.get(self.poll_url())
-        assert res.status_code == 200
-        data = json.loads(res.content)
-        assert not data['status']
-        assert data['msg'] == ['I like cheese.']
+        for _ in range(2):
+            res = self.client.get(self.poll_url())
+            assert res.status_code == 200
+            assert json.loads(res.content) == {
+                'status': False, 'msg': ['I like cheese.']}
+
+    def test_cold_contents_waits_for_extraction_and_index(self):
+        with patch.object(prepare_file_viewer, 'apply_async') as enqueue:
+            response = self.client.get(self.file_url())
+        enqueue.assert_called_once_with(
+            args=(self.file.pk, self.file_viewer.archive_key), retry=False,
+            expires=PREPARATION_TIMEOUT)
+        assert response.status_code == 200
+        assert 'no-store' in response['Cache-Control']
+        assert pq(response.content)('#extracting')
+        assert not self.file_viewer.is_extracted()
+        assert self.client.get(self.poll_url()).json() == {
+            'status': False, 'msg': [None]}
+        self.file_viewer.extract()
+        assert not self.client.get(self.poll_url()).json()['status']
+
+        prepare_file_viewer(self.file.pk, self.file_viewer.archive_key)
+        assert self.client.get(self.poll_url()).json()['status']
+        with patch.object(FileViewer, '_get_files', side_effect=AssertionError):
+            response = self.client.get(self.file_url())
+        assert pq(response.content)('#files-tree')
+        assert not pq(response.content)('#extracting')
+
+    def test_contents_can_retry_after_broker_failure(self):
+        with patch.object(prepare_file_viewer, 'apply_async',
+                          side_effect=OperationalError):
+            response = self.client.get(self.file_url())
+        doc = pq(response.content)
+        assert response.status_code == 200
+        assert doc('#extraction-error a').attr('href') == self.file_url()
+        assert not doc('#extracting')
+        assert pq(self.client.get(self.file_url()).content)('#files-tree')
+
+    def test_failed_index_can_be_retried(self):
+        with patch.object(FileViewer, '_get_files', side_effect=OSError):
+            prepare_file_viewer(self.file.pk, self.file_viewer.archive_key)
+        assert self.file_viewer.is_extracted()
+        assert not self.file_viewer.is_prepared()
+        status = self.client.get(self.poll_url()).json()
+        assert not status['status']
+        assert 'There was an error accessing file' in status['msg'][0]
+        assert pq(self.client.get(self.file_url()).content)('#files-tree')
+
+    def test_replacement_queues_separately_from_pending_archive(self):
+        with patch.object(prepare_file_viewer, 'apply_async') as enqueue:
+            assert self.client.get(self.file_url()).status_code == 200
+            self.file.update(hash='replacement')
+            assert self.client.get(self.file_url()).status_code == 200
+        assert [call[1]['args'][1] for call in enqueue.call_args_list] == [
+            self.file_viewer.archive_key, FileViewer(self.file).archive_key]
+
+    def test_cold_fragment_returns_pending_status(self):
+        url = reverse('files.list', args=[self.file.pk, 'fragment', not_binary])
+        with patch.object(prepare_file_viewer, 'apply_async'):
+            response = self.client.get(url)
+        assert response.status_code == 202
+        assert 'no-store' in response['Cache-Control']
 
     def test_file_chooser_selection(self):
         res = self.client.get(self.file_url())
@@ -641,6 +744,26 @@ class TestDiffViewer(FilesBase, TestCase):
             str(self.files[0].id))
         assert doc('#id_right option[selected]').attr('value') == (
             str(self.files[1].id))
+
+    def test_compare_prepares_only_missing_file(self):
+        self.file_viewer.left.prepare()
+        self.file_viewer.left.preparation_message().save('stale error')
+        right = self.file_viewer.right
+        with patch.object(prepare_file_viewer, 'apply_async') as enqueue:
+            response = self.client.get(self.file_url())
+        assert response.status_code == 200
+        assert pq(response.content)('#extracting')
+        enqueue.assert_called_once_with(
+            args=(right.file.pk, right.archive_key), retry=False,
+            expires=PREPARATION_TIMEOUT)
+        assert not right.is_extracted()
+        assert self.client.get(self.poll_url()).json() == {
+            'status': False, 'msg': [None]}
+
+        prepare_file_viewer(right.file.pk, right.archive_key)
+        assert self.client.get(self.poll_url()).json()['status']
+        response = self.client.get(self.file_url(not_binary))
+        assert pq(response.content)('#diff')
 
     def test_file_chooser_selection_same_hash(self):
         """

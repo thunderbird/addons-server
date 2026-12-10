@@ -3,12 +3,13 @@ import datetime
 import os
 
 from base64 import b64encode
+from functools import partial
 
 import django.dispatch
 
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.files.storage import default_storage as storage
-from django.db import models
+from django.db import models, router, transaction
 from django.utils.encoding import force_text, python_2_unicode_compatible
 from django.utils.functional import cached_property
 from django.utils.translation import gettext
@@ -277,7 +278,16 @@ class Version(OnChangeMixin, ModelBase):
                          created=upload.created, now=now))
         statsd.timing('devhub.version_created_from_upload', upload_time)
 
+        version.schedule_review_preparation()
         return version
+
+    def schedule_review_preparation(self):
+        """Queue viewer preparation once a listed submission is committed."""
+        if self.channel == amo.RELEASE_CHANNEL_LISTED:
+            from olympia.reviewers.tasks import queue_review_archives
+            transaction.on_commit(
+                partial(queue_review_archives, self.pk),
+                using=router.db_for_write(Version))
 
     def license_url(self, impala=False):
         return reverse('addons.license', args=[self.addon.slug, self.version])
@@ -618,6 +628,17 @@ class Version(OnChangeMixin, ModelBase):
     def unreviewed_files(self):
         """A File is unreviewed if its status is amo.STATUS_AWAITING_REVIEW."""
         return self.files.filter(status=amo.STATUS_AWAITING_REVIEW)
+
+    def find_review_comparison(self):
+        """Find the previous manually approved or confirmed version."""
+        return (Version.objects.exclude(pk=self.pk).filter(
+            models.Q(autoapprovalsummary__isnull=True) |
+            models.Q(autoapprovalsummary__verdict=amo.NOT_AUTO_APPROVED) |
+            models.Q(autoapprovalsummary__verdict=amo.AUTO_APPROVED,
+                     autoapprovalsummary__confirmed=True),
+            addon_id=self.addon_id, channel=self.channel,
+            created__lt=self.created,
+            files__status=amo.STATUS_PUBLIC).order_by('-created', '-pk').first())
 
     @property
     def is_ready_for_auto_approval(self):

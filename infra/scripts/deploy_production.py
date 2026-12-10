@@ -13,6 +13,12 @@ from urllib.request import urlopen
 
 import yaml
 
+from infra.scripts.ecs_release import (
+    assert_release_branch,
+    check_task,
+    migration_command,
+    wait_for_worker,
+)
 
 PARAMETER = "/atn/prod/released-image-digest"
 SECRET_PREFIX = "atn/prod/fargate"
@@ -22,6 +28,9 @@ PREFIX = "thunderbird-addons-prod-"
 URN = "urn:pulumi:prod::thunderbird-addons::"
 TASK_DEFINITION = "aws:ecs/taskDefinition:TaskDefinition"
 SCHEDULE_TARGET = f"{URN}**aws:scheduler/schedule:Schedule::{PREFIX}*"
+SERVICE_TARGET = f"{URN}**aws:ecs/service:Service::{PREFIX}*"
+WORKER = f"{PREFIX}worker"
+WORKER_TARGET = f"{URN}**aws:ecs/service:Service::{WORKER}"
 ALLOWED_OPERATIONS = {"same", "read", "refresh", "create", "update"}
 TASK_REPLACEMENTS = {"replace", "create-replacement", "delete-replaced"}
 AUTOSCALING_DELETES = {
@@ -36,8 +45,8 @@ SERVICES = {
     "versioncheck": "versioncheck",
 }
 
-# The standalone cron task mounts EFS with the same access point and identity as
-# the services. This check exercises NFS access without running Django or cron.
+# The cron task checks NFS access with the same access point and identity as
+# the services before applying any pending migrations.
 STORAGE_CHECK = """
 import os
 from pathlib import Path
@@ -100,12 +109,7 @@ def pulumi(*args, capture=False):
 
 
 def assert_current_branch():
-    ref = "refs/heads/production"
-    head = run("git", "ls-remote", "--exit-code", "origin", ref, capture=True).split()[
-        0
-    ]
-    if os.environ["GITHUB_REF"] != ref or head != os.environ["GITHUB_SHA"]:
-        raise RuntimeError("A newer production commit has superseded this deployment")
+    assert_release_branch("production")
 
 
 def read_released_image():
@@ -340,87 +344,67 @@ def verify_public_search():
     return None
 
 
-def check_storage():
-    cluster = PREFIX + "worker"
+def cron_task_configuration():
     outputs = json.loads(pulumi("stack", "output", "--json", capture=True))
-    task_definition = outputs["cron_task_definition_arn"]
-    definition = aws(
-        "ecs", "describe-task-definition", "--task-definition", task_definition
-    )
-    if (
-        not definition["taskDefinition"]["volumes"][0]["efsVolumeConfiguration"][
-            "authorizationConfig"
-        ]["iam"]
-        == "ENABLED"
-    ):
-        raise RuntimeError(
-            "The storage check requires the production EFS access point and IAM"
-        )
-    overrides = {
-        "containerOverrides": [
-            {"name": "cron", "command": ["python3", "-c", STORAGE_CHECK]}
-        ]
-    }
-    networking = {
+    network = {
         "awsvpcConfiguration": {
             "subnets": outputs["private_subnet_ids"],
             "securityGroups": [outputs["production_worker_security_group_id"]],
             "assignPublicIp": "DISABLED",
         }
     }
-    result = aws(
-        "ecs",
-        "run-task",
-        "--cluster",
-        cluster,
-        "--launch-type",
-        "FARGATE",
-        "--task-definition",
-        task_definition,
-        "--overrides",
-        json.dumps(overrides),
-        "--network-configuration",
-        json.dumps(networking),
-    )
-    if result["failures"]:
-        raise RuntimeError(f"EFS check task failed to start: {result['failures']}")
-    (task,) = result["tasks"]
-    arn = task["taskArn"]
-    try:
-        run("aws", "ecs", "wait", "tasks-stopped", "--cluster", cluster, "--tasks", arn)
-    except subprocess.CalledProcessError:
-        aws(
-            "ecs",
-            "stop-task",
-            "--cluster",
-            cluster,
-            "--task",
-            arn,
-            "--reason",
-            "EFS check timed out",
-        )
-        raise
-    result = aws("ecs", "describe-tasks", "--cluster", cluster, "--tasks", arn)
-    (task,) = result["tasks"]
-    container = next(
-        (item for item in task["containers"] if item["name"] == "cron"), {}
-    )
-    if container.get("exitCode") is not None:
-        task_id = arn.rsplit("/", 1)[-1]
-        events = aws(
-            "logs",
-            "get-log-events",
-            "--log-group-name",
-            f"/ecs/{PREFIX}cron",
-            "--log-stream-name",
-            f"cron/cron/{task_id}",
-        )["events"]
-        for event in events:
-            print(event["message"], flush=True)
-    if container.get("exitCode") != 0:
+    return outputs["cron_task_definition_arn"], network
+
+
+def check_storage(digest, *, migrate):
+    import boto3
+
+    ecs = boto3.client("ecs")
+    task_definition, network = cron_task_configuration()
+    definition = ecs.describe_task_definition(taskDefinition=task_definition)[
+        "taskDefinition"
+    ]
+    if (
+        not definition["volumes"][0]["efsVolumeConfiguration"]["authorizationConfig"][
+            "iam"
+        ]
+        == "ENABLED"
+    ):
         raise RuntimeError(
-            f"EFS check failed: {task.get('stoppedReason')} {container.get('reason', '')}"
+            "The storage check requires the production EFS access point and IAM"
         )
+    (cron,) = (
+        item for item in definition["containerDefinitions"] if item["name"] == "cron"
+    )
+    if cron["image"] != f"{REGISTRY}/{PROD_REPO}@{digest}":
+        raise RuntimeError(f"Unexpected image in {task_definition}")
+    variables = {item["name"]: item["value"] for item in cron["environment"]}
+    if variables.get("READ_ONLY") != ("false" if migrate else "true"):
+        raise RuntimeError(f"Unexpected write mode in {task_definition}")
+    command = ["python3", "-c", STORAGE_CHECK]
+    if migrate:
+        command = [
+            "bash",
+            "-ec",
+            'python3 -c "$1" && ' + migration_command("/var/addons/shared_storage"),
+            "production-release-checks",
+            STORAGE_CHECK,
+        ]
+    check_task(
+        ecs,
+        boto3.client("logs"),
+        WORKER,
+        network,
+        definition["taskDefinitionArn"],
+        "cron",
+        command,
+        started_by="atn-prod-release-checks",
+        log_group=f"/ecs/{PREFIX}cron",
+        log_prefix="cron",
+        before_start=assert_current_branch,
+        show_logs=True,
+        stop_on_timeout=not migrate,
+    )
 
 
 def get_schedule(name):
@@ -455,6 +439,12 @@ def verify_schedules(resources, digest, enabled):
             raise RuntimeError(f"Unexpected cron revision in {name}")
         if schedule["State"] != ("ENABLED" if enabled else "DISABLED"):
             raise RuntimeError(f"Unexpected state in schedule {name}")
+
+
+def verify_worker(digest):
+    import boto3
+
+    wait_for_worker(boto3.client("ecs"), WORKER, digest)
 
 
 def main():
@@ -505,14 +495,33 @@ def main():
         verify_schedules(resources, digest, enabled=False)
 
     os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
-    # Keep services and new task definitions in the same saved plan so
-    # Pulumi can apply their dependencies in order.
+    if deployment["writable"]:
+        # Prepare infrastructure and register the new revisions before running
+        # migrations. Services and their autoscalers can depend on one another.
+        apply_plan(
+            "Prepare production release",
+            "--exclude",
+            SERVICE_TARGET,
+            "--exclude",
+            f"{URN}**aws:appautoscaling/target:Target::{PREFIX}*",
+            "--exclude",
+            f"{URN}**aws:appautoscaling/policy:Policy::{PREFIX}*",
+            "--exclude",
+            SCHEDULE_TARGET,
+        )
+        check_storage(candidate, migrate=True)
+
+    if deployment["workersEnabled"]:
+        apply_plan("Production Celery workers", "--target", WORKER_TARGET)
+        verify_worker(candidate)
+
     apply_plan(
         "Production application and infrastructure", "--exclude", SCHEDULE_TARGET
     )
     verify_services(candidate, minimums, deployment["writable"])
     os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
-    check_storage()
+    if not deployment["writable"]:
+        check_storage(candidate, migrate=False)
     search_error = verify_public_search() if deployment["servicesEnabled"] else None
     apply_plan("Production schedules", "--target", SCHEDULE_TARGET)
     verify_schedules(resources, candidate, deployment["schedulesEnabled"])

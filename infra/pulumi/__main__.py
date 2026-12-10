@@ -1638,9 +1638,25 @@ def main():
             ]
         )
 
+        cron_volumes = [
+            aws.ecs.TaskDefinitionVolumeArgs(
+                name="addons-efs",
+                efs_volume_configuration=aws.ecs.TaskDefinitionVolumeEfsVolumeConfigurationArgs(
+                    file_system_id=efs_filesystem_id,
+                    root_directory="/",
+                    transit_encryption="ENABLED",
+                    # The service access point maps writes to olympia (9500:9500).
+                    authorization_config=aws.ecs.TaskDefinitionVolumeEfsVolumeConfigurationAuthorizationConfigArgs(
+                        access_point_id=efs_access_point_id,
+                        iam="ENABLED" if prod else "DISABLED",
+                    ),
+                ),
+            )
+        ]
+        cron_name = f"{project.name_prefix}-cron"
         cron_task_definition = aws.ecs.TaskDefinition(
-            f"{project.name_prefix}-cron",
-            family=f"{project.name_prefix}-cron",
+            cron_name,
+            family=cron_name,
             cpu="512",  # 0.5 vCPU - probably sufficient for management commands
             memory="1024",  # 1 GB
             network_mode="awsvpc",
@@ -1649,23 +1665,7 @@ def main():
             task_role_arn=cron_task_role.arn,
             container_definitions=cron_container_def,
             skip_destroy=True if prod else None,
-            volumes=[
-                aws.ecs.TaskDefinitionVolumeArgs(
-                    name="addons-efs",
-                    efs_volume_configuration=aws.ecs.TaskDefinitionVolumeEfsVolumeConfigurationArgs(
-                        file_system_id=efs_filesystem_id,
-                        root_directory="/",
-                        transit_encryption="ENABLED",
-                        # Same access point as the service tasks so cron
-                        # writes arrive as olympia (9500:9500) into /addons,
-                        # not as root into the EFS root directory
-                        authorization_config=aws.ecs.TaskDefinitionVolumeEfsVolumeConfigurationAuthorizationConfigArgs(
-                            access_point_id=efs_access_point_id,
-                            iam="ENABLED" if prod else "DISABLED",
-                        ),
-                    ),
-                )
-            ],
+            volumes=cron_volumes,
             tags=project.common_tags,
             opts=pulumi.ResourceOptions(
                 depends_on=[
@@ -1693,6 +1693,7 @@ def main():
                 requires_compatibilities=["FARGATE"],
                 execution_role_arn=cron_execution_role.arn,
                 task_role_arn=cron_task_role.arn,
+                volumes=cron_volumes if writable else None,
                 container_definitions=pulumi.Output.json_dumps(
                     [
                         {
@@ -1700,10 +1701,24 @@ def main():
                             "image": image,
                             "essential": True,
                             "command": ["manage", "bootstrap_stage_search"],
+                            "mountPoints": (
+                                [
+                                    {
+                                        "sourceVolume": "addons-efs",
+                                        "containerPath": "/var/addons",
+                                    }
+                                ]
+                                if writable
+                                else []
+                            ),
                             "environment": [
                                 {
                                     "name": "DJANGO_SETTINGS_MODULE",
                                     "value": "settings_local_stage",
+                                },
+                                {
+                                    "name": "ATN_RUN_MIGRATIONS",
+                                    "value": "true" if writable else "false",
                                 },
                                 *stage_task_environment(False),
                                 *dependency_environment,
@@ -1720,6 +1735,9 @@ def main():
                     ]
                 ),
                 tags=project.common_tags,
+                opts=pulumi.ResourceOptions(
+                    depends_on=efs_mount_targets if writable else None
+                ),
             )
 
         # ---------------------------------------------------------------------

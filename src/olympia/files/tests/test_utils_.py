@@ -963,6 +963,17 @@ def test_atomic_lock_with_lock_attained():
         assert lock_attained
 
 
+@mock.patch.object(flufl.lock, 'Lock')
+def test_atomic_lock_holder_released_during_timeout(lock):
+    lock.return_value.lock.side_effect = flufl.lock.TimeOutError
+    lock.return_value._releasetime = -1
+
+    with utils.atomic_lock('/tmp/', 'released-lock') as lock_attained:
+        assert not lock_attained
+
+    assert not lock.return_value.unlock.called
+
+
 @mock.patch.object(flufl.lock._lockfile, 'CLOCK_SLOP', timedelta(seconds=0))
 def test_atomic_lock_lifetime():
     def _get_lock():

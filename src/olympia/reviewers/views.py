@@ -41,6 +41,7 @@ from olympia.api.permissions import (
     AllowAddonAuthor, AllowReviewer, AllowReviewerUnlisted, AnyOf)
 from olympia.constants.reviewers import REVIEWS_PER_PAGE, REVIEWS_PER_PAGE_MAX
 from olympia.devhub import tasks as devhub_tasks
+from olympia.lib.cache import cache_get_or_set
 from olympia.ratings.models import Rating, RatingFlag
 from olympia.reviewers.forms import (
     AllAddonSearchForm, MOTDForm, PublicWhiteboardForm, QueueSearchForm,
@@ -74,19 +75,9 @@ def base_context(**kw):
     return ctx
 
 
-def context(request, **kw):
-    admin_reviewer = is_admin_reviewer(request)
-    extension_reviews = acl.action_allowed(
-        request, amo.permissions.ADDONS_REVIEW)
-    theme_reviews = acl.action_allowed(
-        request, amo.permissions.STATIC_THEMES_REVIEW)
-    ctx = {
-        'queue_counts': queue_counts(admin_reviewer=admin_reviewer,
-                                     extension_reviews=extension_reviews,
-                                     theme_reviews=theme_reviews),
-    }
-    ctx.update(base_context(**kw))
-    return ctx
+def queue_context(request, **kw):
+    counts = {} if kw.get('unlisted') else queue_counts(request)
+    return base_context(queue_counts=counts, **kw)
 
 
 @ratings_moderator_required
@@ -104,7 +95,7 @@ def ratings_moderation_log(request):
 
     pager = amo.utils.paginate(request, mod_log, 50)
 
-    data = context(request, form=form, pager=pager)
+    data = base_context(form=form, pager=pager)
 
     return render(request, 'reviewers/moderationlog.html', data)
 
@@ -136,7 +127,7 @@ def ratings_moderation_log_detail(request, id):
             review.undelete()
         return redirect('reviewers.ratings_moderation_log.detail', id)
 
-    data = context(request, log=log, can_undelete=can_undelete)
+    data = base_context(log=log, can_undelete=can_undelete)
     return render(request, 'reviewers/moderationlog_detail.html', data)
 
 
@@ -324,13 +315,13 @@ def performance(request, user_id=False):
         }
     }
 
-    data = context(request,
-                   monthly_data=json.dumps(monthly_data),
-                   performance_month=performance_total['month'],
-                   performance_year=performance_total['year'],
-                   breakdown=breakdown, point_total=point_total,
-                   reviewers=reviewers, current_user=user, is_admin=is_admin,
-                   is_user=(request.user.id == user.id))
+    data = base_context(
+        monthly_data=json.dumps(monthly_data),
+        performance_month=performance_total['month'],
+        performance_year=performance_total['year'],
+        breakdown=breakdown, point_total=point_total,
+        reviewers=reviewers, current_user=user, is_admin=is_admin,
+        is_user=(request.user.id == user.id))
 
     return render(request, 'reviewers/performance.html', data)
 
@@ -414,7 +405,7 @@ def _performance_by_month(user_id, months=12, end_month=None, end_year=None):
 def motd(request):
     form = None
     form = MOTDForm(initial={'motd': get_config('reviewers_review_motd')})
-    data = context(request, form=form)
+    data = base_context(form=form)
     return render(request, 'reviewers/motd.html', data)
 
 
@@ -425,7 +416,7 @@ def save_motd(request):
     if form.is_valid():
         set_config('reviewers_review_motd', form.cleaned_data['motd'])
         return redirect(reverse('reviewers.motd'))
-    data = context(request, form=form)
+    data = base_context(form=form)
     return render(request, 'reviewers/motd.html', data)
 
 
@@ -507,41 +498,45 @@ def _queue(request, TableObj, tab, qs=None, unlisted=False,
     page = paginate(request, table.rows, per_page=per_page)
     table.set_page(page)
     return render(request, 'reviewers/queue.html',
-                  context(request, table=table, page=page, tab=tab,
-                          search_form=search_form,
-                          point_types=amo.REVIEWED_AMO,
-                          unlisted=unlisted))
+                  queue_context(request, table=table, page=page, tab=tab,
+                                search_form=search_form,
+                                point_types=amo.REVIEWED_AMO,
+                                unlisted=unlisted))
 
 
-def queue_counts(admin_reviewer, extension_reviews, theme_reviews):
-    def construct_query_from_sql_model(sqlmodel):
-        qs = sqlmodel.objects
+def queue_counts(request):
+    admin = is_admin_reviewer(request)
+    extensions = acl.action_allowed(request, amo.permissions.ADDONS_REVIEW)
+    themes = acl.action_allowed(request, amo.permissions.STATIC_THEMES_REVIEW)
 
-        if not admin_reviewer:
+    def legacy_count(model):
+        qs = model.objects
+        if not admin:
             qs = filter_admin_review_for_legacy_queue(qs)
-        qs = filter_static_themes(qs, extension_reviews, theme_reviews)
-        return qs.count
+        return filter_static_themes(qs, extensions, themes).count()
 
-    expired = (
-        Addon.objects.filter(
+    counts = {}
+    if extensions or themes:
+        counts['pending'] = legacy_count(ViewPendingQueue)
+        counts['nominated'] = legacy_count(ViewFullReviewQueue)
+    if acl.action_allowed(request, amo.permissions.RATINGS_MODERATE):
+        counts['moderated'] = Rating.objects.all().to_moderate().count()
+    if acl.action_allowed(request, amo.permissions.ADDONS_POST_REVIEW):
+        counts['auto_approved'] = cache_get_or_set(
+            'reviewer-queue-count:auto-approved:{}'.format(admin),
+            lambda: AutoApprovalSummary.get_auto_approved_queue(
+                admin_reviewer=admin).count(), timeout=30)
+    if acl.action_allowed(request, amo.permissions.ADDONS_CONTENT_REVIEW):
+        counts['content_review'] = cache_get_or_set(
+            'reviewer-queue-count:content-review:{}'.format(admin),
+            lambda: AutoApprovalSummary.get_content_review_queue(
+                admin_reviewer=admin).count(), timeout=30)
+    if admin:
+        counts['expired_info_requests'] = Addon.objects.filter(
             addonreviewerflags__pending_info_request__lt=datetime.now(),
             status__in=(amo.STATUS_NOMINATED, amo.STATUS_PUBLIC),
-            disabled_by_user=False)
-        .order_by('addonreviewerflags__pending_info_request'))
-
-    counts = {
-        'pending': construct_query_from_sql_model(ViewPendingQueue),
-        'nominated': construct_query_from_sql_model(ViewFullReviewQueue),
-        'moderated': Rating.objects.all().to_moderate().count,
-        'auto_approved': (
-            AutoApprovalSummary.get_auto_approved_queue(
-                admin_reviewer=admin_reviewer).count),
-        'content_review': (
-            AutoApprovalSummary.get_content_review_queue(
-                admin_reviewer=admin_reviewer).count),
-        'expired_info_requests': expired.count,
-    }
-    return {queue: count() for (queue, count) in six.iteritems(counts)}
+            disabled_by_user=False).count()
+    return counts
 
 
 @legacy_addons_or_themes_reviewer_required
@@ -582,10 +577,10 @@ def queue_moderated(request):
         return redirect(reverse('reviewers.queue_moderated'))
 
     return render(request, 'reviewers/queue.html',
-                  context(request, reviews_formset=reviews_formset,
-                          tab='moderated', page=page, flags=flags,
-                          search_form=None,
-                          point_types=amo.REVIEWED_AMO))
+                  queue_context(
+                      request, reviews_formset=reviews_formset,
+                      tab='moderated', page=page, flags=flags, search_form=None,
+                      point_types=amo.REVIEWED_AMO))
 
 
 @unlisted_addons_reviewer_required
@@ -844,26 +839,7 @@ def review(request, addon, channel=None):
 
     actions = form.helper.actions.items()
 
-    try:
-        # Find the previously approved version to compare to.
-        show_diff = version and (
-            addon.versions.exclude(id=version.id).filter(
-                # We're looking for a version that was either manually approved
-                # (either it has no auto approval summary, or it has one but
-                # with a negative verdict because it was locked by a reviewer
-                # who then approved it themselves), or auto-approved but then
-                # confirmed.
-                Q(autoapprovalsummary__isnull=True) |
-                Q(autoapprovalsummary__verdict=amo.NOT_AUTO_APPROVED) |
-                Q(autoapprovalsummary__verdict=amo.AUTO_APPROVED,
-                  autoapprovalsummary__confirmed=True)
-            ).filter(
-                channel=channel,
-                files__isnull=False,
-                created__lt=version.created,
-                files__status=amo.STATUS_PUBLIC).latest())
-    except Version.DoesNotExist:
-        show_diff = None
+    show_diff = version and version.find_review_comparison()
 
     # The actions we shouldn't show a minimal form for.
     actions_full = [
@@ -924,8 +900,8 @@ def review(request, addon, channel=None):
         amo.LOG.REMOVE_USER_WITH_ROLE.id]
     user_changes_log = ActivityLog.objects.filter(
         action__in=user_changes_actions, addonlog__addon=addon).order_by('id')
-    ctx = context(
-        request, actions=actions, actions_comments=actions_comments,
+    ctx = base_context(
+        actions=actions, actions_comments=actions_comments,
         actions_full=actions_full, addon=addon,
         api_token=request.COOKIES.get(API_TOKEN_COOKIE, None),
         approvals_info=approvals_info, auto_approval_info=auto_approval_info,
@@ -1062,7 +1038,7 @@ def reviewlog(request):
                 Q(user__username__icontains=term)).distinct()
 
     pager = amo.utils.paginate(request, approvals, 50)
-    data = context(request, form=form, pager=pager)
+    data = base_context(form=form, pager=pager)
     return render(request, 'reviewers/reviewlog.html', data)
 
 
@@ -1073,14 +1049,14 @@ def abuse_reports(request, addon):
     reports = AbuseReport.objects.filter(
         Q(addon=addon) | Q(user__in=developers)).order_by('-created')
     reports = amo.utils.paginate(request, reports)
-    data = context(request, addon=addon, reports=reports)
+    data = base_context(addon=addon, reports=reports)
     return render(request, 'reviewers/abuse_reports.html', data)
 
 
 @any_reviewer_required
 def leaderboard(request):
-    return render(request, 'reviewers/leaderboard.html', context(
-        request, scores=ReviewerScore.all_users_by_score()))
+    return render(request, 'reviewers/leaderboard.html', base_context(
+        scores=ReviewerScore.all_users_by_score()))
 
 
 # Permission checks for this view are done inside, depending on type of review

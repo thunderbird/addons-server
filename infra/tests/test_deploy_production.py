@@ -76,6 +76,46 @@ class ScheduleTests(unittest.TestCase):
         self.assertIs(error.exception, denied)
 
 
+class ProductionTaskTests(unittest.TestCase):
+    def test_writable_release_checks_storage_before_migrating_in_one_task(self):
+        ecs, logs = Mock(), Mock()
+        image = f"{deploy.REGISTRY}/{deploy.PROD_REPO}@candidate"
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "taskDefinitionArn": "cron:2",
+                "containerDefinitions": [
+                    {
+                        "name": "cron",
+                        "image": image,
+                        "environment": [{"name": "READ_ONLY", "value": "false"}],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "efsVolumeConfiguration": {
+                            "authorizationConfig": {"iam": "ENABLED"}
+                        }
+                    }
+                ],
+            }
+        }
+        with (
+            patch("boto3.client", side_effect=[ecs, logs]),
+            patch.object(
+                deploy, "cron_task_configuration", return_value=("cron:2", {})
+            ),
+            patch.object(deploy, "check_task") as check_task,
+        ):
+            deploy.check_storage("candidate", migrate=True)
+
+        check_task.assert_called_once()
+        command = check_task.call_args.args[6]
+        self.assertTrue(command[2].startswith('python3 -c "$1" && flock '))
+        self.assertIn("/var/addons/shared_storage/.schema-migrations.lock", command[2])
+        self.assertIs(command[-1], deploy.STORAGE_CHECK)
+        self.assertFalse(check_task.call_args.kwargs["stop_on_timeout"])
+
+
 class ProductionReleaseTests(unittest.TestCase):
     released = "sha256:" + "a" * 64
     candidate = "sha256:" + "b" * 64
@@ -113,6 +153,7 @@ class ProductionReleaseTests(unittest.TestCase):
             name: getattr(self.operations, name)
             for name in (
                 "apply_plan",
+                "verify_worker",
                 "verify_services",
                 "check_storage",
                 "verify_public_search",
@@ -149,30 +190,44 @@ class ProductionReleaseTests(unittest.TestCase):
         self.assertEqual(self.plan_images, [self.released])
         self.operations.aws.assert_not_called()
 
-    def test_rollout_keeps_new_task_definitions_and_services_in_one_plan(self):
+    def test_migrations_and_workers_precede_web_and_schedules(self):
         deploy.main()
 
         deploy.check_image.assert_called_once_with(self.candidate)
         calls = self.operations.mock_calls
-        self.assertEqual(calls[0].args[1:], ("--exclude", deploy.SCHEDULE_TARGET))
-        self.assertEqual(calls[1].args[0], self.candidate)
+        self.assertIn(deploy.SERVICE_TARGET, calls[0].args)
         self.assertEqual(
-            calls[2:4], [call.check_storage(), call.verify_public_search()]
+            calls[1:5],
+            [
+                call.check_storage(self.candidate, migrate=True),
+                call.apply_plan(
+                    "Production Celery workers", "--target", deploy.WORKER_TARGET
+                ),
+                call.verify_worker(self.candidate),
+                call.apply_plan(
+                    "Production application and infrastructure",
+                    "--exclude",
+                    deploy.SCHEDULE_TARGET,
+                ),
+            ],
         )
-        self.assertEqual(calls[4].args[1:], ("--target", deploy.SCHEDULE_TARGET))
+        self.assertEqual(calls[7].args[1:], ("--target", deploy.SCHEDULE_TARGET))
         self.assertEqual(
             [step[0] for step in calls],
             [
                 "apply_plan",
-                "verify_services",
                 "check_storage",
+                "apply_plan",
+                "verify_worker",
+                "apply_plan",
+                "verify_services",
                 "verify_public_search",
                 "apply_plan",
                 "verify_schedules",
                 "aws",
             ],
         )
-        self.assertEqual(self.plan_images, [self.candidate, self.candidate])
+        self.assertEqual(self.plan_images, [self.candidate] * 4)
         self.operations.aws.assert_called_once_with(
             "ssm",
             "put-parameter",
@@ -185,7 +240,7 @@ class ProductionReleaseTests(unittest.TestCase):
             "--overwrite",
         )
 
-    def test_failed_application_apply_stops_the_release(self):
+    def test_failed_preparation_stops_the_release(self):
         failure = subprocess.CalledProcessError(1, ["pulumi", "up"])
         self.operations.apply_plan.side_effect = failure
 
@@ -193,16 +248,42 @@ class ProductionReleaseTests(unittest.TestCase):
             deploy.main()
 
         self.assertIs(error.exception, failure)
-        self.assertEqual(
-            self.operations.mock_calls,
-            [
-                call.apply_plan(
-                    "Production application and infrastructure",
-                    "--exclude",
-                    deploy.SCHEDULE_TARGET,
-                ),
-            ],
+        self.operations.apply_plan.assert_called_once()
+        self.operations.check_storage.assert_not_called()
+        self.operations.verify_services.assert_not_called()
+
+    def test_migration_failure_blocks_worker_and_web_releases(self):
+        self.operations.check_storage.side_effect = RuntimeError("Migration failed")
+
+        with self.assertRaisesRegex(RuntimeError, "Migration failed"):
+            deploy.main()
+
+        self.operations.apply_plan.assert_called_once()
+        self.operations.verify_worker.assert_not_called()
+
+    def test_unready_workers_block_web_and_schedules(self):
+        self.operations.verify_worker.side_effect = RuntimeError("Workers not ready")
+
+        with self.assertRaisesRegex(RuntimeError, "Workers not ready"):
+            deploy.main()
+
+        self.assertEqual(self.operations.apply_plan.call_count, 2)
+        self.operations.verify_services.assert_not_called()
+        self.operations.verify_schedules.assert_not_called()
+
+    def test_read_only_release_skips_database_migrations_and_worker_barrier(self):
+        self.config["deployment"].update(
+            writable=False, workersEnabled=False, schedulesEnabled=False
         )
+
+        with patch.object(deploy, "any_schedule_enabled", return_value=False):
+            deploy.main()
+
+        self.operations.check_storage.assert_called_once_with(
+            self.candidate, migrate=False
+        )
+        self.operations.verify_worker.assert_not_called()
+        self.assertEqual(self.plan_images, [self.candidate] * 2)
 
     def test_failed_schedule_check_leaves_the_released_digest_unmodified(self):
         failure = RuntimeError("Failed to verify candidate schedules")
@@ -212,7 +293,7 @@ class ProductionReleaseTests(unittest.TestCase):
             deploy.main()
 
         self.assertIs(error.exception, failure)
-        self.assertEqual(self.plan_images, [self.candidate, self.candidate])
+        self.assertEqual(self.plan_images, [self.candidate] * 4)
         self.operations.verify_services.assert_called_once()
         self.operations.aws.assert_not_called()
 
@@ -231,6 +312,4 @@ class ProductionReleaseTests(unittest.TestCase):
                 call.verify_schedules(self.resources, self.released, enabled=False),
             ],
         )
-        self.assertEqual(
-            self.plan_images, [self.released, self.candidate, self.candidate]
-        )
+        self.assertEqual(self.plan_images, [self.released, *([self.candidate] * 3)])

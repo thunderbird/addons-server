@@ -26,9 +26,11 @@ pulumi stack select thunderbird/thunderbird-addons/stage
 
 A pull request targeting `master` builds the image and runs the application tests.
 A push to `master` publishes the image and starts the stage deploy job in the same
-workflow run. The job uses the pushed digest for web, search, worker, VersionCheck and
-cron. It refreshes and previews the stage release resources, applies the saved
-plan and checks the running tasks and `/__version__` against the publication.
+workflow run. The one-off Fargate task for search bootstrap runs pending Schematic
+migrations first on writable releases. The job waits for the new Celery workers
+to pass their health checks and for the old workers to exit before updating web,
+search, VersionCheck and schedules. It checks the running tasks and `/__version__`
+against the published digest.
 
 ### Web traffic and downloads
 
@@ -72,10 +74,6 @@ Bootstrap that role in account `768512802988`, region `us-west-2`, from
 subnets and the stage EFS mount security group. The deploy job manages the
 filesystem, access point and mount targets. The mount security group and its
 ingress rules are provisioned with the stage network.
-
-Apply the template before merging the first search release. The deploy role
-needs permission to create the stage search service, its target group and rules
-on the stage web listener.
 
 Pulumi deregisters the previous ECS task definition after replacing it.
 AWS authorizes deregistration at the account and region level. The role can
@@ -260,7 +258,8 @@ it from the reviewed `master` commit once stage passes.
 
 Apply the template separately with IAM administrator credentials. GitHub
 Actions can create the bounded application runtime roles. The deployment role
-and its policies are managed by this template.
+and its policies are managed by this template. Apply the updated template before
+enabling the migration workflow so it can inspect tasks in the worker cluster.
 
 ```bash
 aws cloudformation deploy --region us-west-2 \
@@ -343,8 +342,19 @@ counts at or above the minimum. The production search service also preserves
 its running capacity at or above the configured minimum. The workflow waits
 for ECS stability and verifies the search task's write mode.
 
-The release applies infrastructure, ECS task definitions and services in one
-saved Pulumi plan. It updates cron schedules after the ECS and EFS checks.
+For writable releases, the workflow prepares infrastructure and task definitions,
+then checks EFS and runs pending Schematic migrations in the same cron task before
+changing services. It rolls enabled Celery workers first and waits for the new
+tasks to pass their health checks and for the old tasks to exit. It then applies
+the full application plan and updates cron schedules after the ECS checks.
+Read-only releases run the EFS check after updating services. A failed migration
+or worker rollout stops the release before web is updated.
+
+The migration task uses the release image and the environment's writer database
+credentials, which must be able to apply the pending SQL and update `schema_version`.
+The task holds a lock on the shared filesystem while applying migrations.
+Write migrations that can run while services from the preceding release are live.
+Keep new Celery workers compatible with messages that the preceding release queued.
 
 The workflow records the image digest in Parameter Store after ECS, EFS, cron
 and search verification. It uses that digest for subsequent previews. A

@@ -6,21 +6,19 @@ import zipfile
 
 from django import forms
 from django.conf import settings
-from django.core.cache import cache
 from django.core.files.storage import default_storage as storage
 
 import flufl.lock
 import pytest
 import six
 
-from freezegun import freeze_time
 from mock import Mock, patch
 
 from olympia import amo
 from olympia.amo.tests import TestCase
-from olympia.files.file_viewer import DiffHelper, FileViewer, extract_file
+from olympia.files.file_viewer import DiffHelper, FileViewer
 from olympia.files.models import File
-from olympia.files.utils import SafeZip, get_all_files
+from olympia.files.utils import SafeZip
 
 
 root = os.path.join(settings.ROOT, 'src/olympia/files/fixtures/files')
@@ -33,6 +31,7 @@ def get_file(filename):
 def make_file(pk, file_path, **kwargs):
     obj = Mock()
     obj.id = obj.pk = pk
+    obj.hash = ''
     for k, v in kwargs.items():
         setattr(obj, k, v)
     obj.file_path = file_path
@@ -98,7 +97,7 @@ class TestFileViewer(TestCase):
         # Not extracting, the viewer is locked, lock could not be attained
         assert not self.viewer.extract()
 
-    def test_extract_file_locked_message(self):
+    def test_prepare_waits_when_locked(self):
         self.viewer.src = get_file('dictionary-test.xpi')
         assert not self.viewer.is_extracted()
 
@@ -112,21 +111,20 @@ class TestFileViewer(TestCase):
 
         assert lock.is_locked
 
-        msg = extract_file(self.viewer)
-        assert str(msg.get()).startswith(u'File viewer is locked')
-        msg.delete()
+        assert not self.viewer.prepare()
 
     def test_cleanup(self):
         self.viewer.extract()
         self.viewer.cleanup()
         assert not self.viewer.is_extracted()
 
-    @freeze_time('2017-01-08 02:01:00')
-    def test_dest(self):
-        viewer = FileViewer(make_file(1, get_file('webextension.xpi')))
-        assert viewer.dest == os.path.join(
-            settings.TMP_PATH, 'file_viewer',
-            '0108', str(self.viewer.file.pk))
+    def test_replaced_archive_does_not_reuse_prepared_contents(self):
+        self.viewer.prepare()
+        self.viewer.file.hash = 'updated-hash'
+        replacement = FileViewer(self.viewer.file)
+        assert self.viewer.is_prepared()
+        assert replacement.dest != self.viewer.dest
+        assert not replacement.is_prepared()
 
     def test_isbinary(self):
         binary = self.viewer._is_binary
@@ -144,12 +142,12 @@ class TestFileViewer(TestCase):
         for txt in ['#!/usr/bin/python', '#python', u'\0x2']:
             open(filename, 'w').write(txt)
             m, encoding = mimetypes.guess_type(filename)
-            assert not binary(m, filename), '%s should not be binary' % txt
+            assert not binary(m, filename, txt.encode()), txt
 
         for txt in ['MZ']:
             open(filename, 'w').write(txt)
             m, encoding = mimetypes.guess_type(filename)
-            assert binary(m, filename), '%s should be binary' % txt
+            assert binary(m, filename, txt.encode()), txt
         os.remove(filename)
 
     def test_truncate(self):
@@ -162,11 +160,9 @@ class TestFileViewer(TestCase):
                       'somelongfilenam...somelonge..'],):
             assert truncate(x) == y
 
-    def test_get_files_not_extracted_runs_extraction(self):
-        self.viewer.src = get_file('dictionary-test.xpi')
+    def test_get_files_leaves_cold_archive_unextracted(self):
+        assert not self.viewer.get_files()
         assert not self.viewer.is_extracted()
-        self.viewer.get_files()
-        assert self.viewer.is_extracted()
 
     def test_get_files_size(self):
         self.viewer.extract()
@@ -212,7 +208,6 @@ class TestFileViewer(TestCase):
         subdir = os.path.join(dest, 'chrome')
         os.mkdir(subdir)
         open(os.path.join(subdir, 'foo'), 'w')
-        cache.delete(self.viewer._cache_key())
         files = list(self.viewer.get_files().keys())
         rt = files.index(u'chrome')
         assert files[rt:rt + 3] == [u'chrome', u'chrome/foo', u'dictionaries']
@@ -281,31 +276,15 @@ class TestFileViewer(TestCase):
         with self.assertRaises(IOError):
             self.viewer.get_files()
 
-    @patch('olympia.files.file_viewer.os.fsync')
-    def test_verify_files_doesnt_call_fsync_regularly(self, fsync):
-        self.viewer.extract()
-
-        assert not fsync.called
-
-    @patch('olympia.files.file_viewer.os.fsync')
-    def test_verify_files_calls_fsync_on_differences(self, fsync):
-        self.viewer.extract()
-
-        assert not fsync.called
-
-        files_to_verify = get_all_files(self.viewer.dest)
-        files_to_verify.pop()
-
-        module_path = 'olympia.files.file_viewer.get_all_files'
-        with patch(module_path) as get_all_files_mck:
-            get_all_files_mck.return_value = files_to_verify
-
-            with pytest.raises(ValueError):
-                # We don't put things back into place after fsync
-                # so a `ValueError` is raised
-                self.viewer._verify_files(files_to_verify)
-
-        assert len(fsync.call_args_list) == len(files_to_verify) + 1
+    @patch('olympia.files.file_viewer.os.rename', side_effect=OSError)
+    def test_failed_publication_leaves_no_extracted_files(self, rename):
+        with pytest.raises(OSError):
+            self.viewer.prepare()
+        workdir, destination = rename.call_args[0]
+        assert destination == self.viewer.dest
+        assert os.path.dirname(workdir) == self.viewer.cache_dir
+        assert not os.path.exists(workdir)
+        assert not self.viewer.is_extracted()
 
 
 class TestSearchEngineHelper(TestCase):
@@ -379,10 +358,6 @@ class TestDiffHelper(TestCase):
         self.helper.cleanup()
         super(TestDiffHelper, self).tearDown()
 
-    def clear_cache(self):
-        cache.delete(self.helper.left._cache_key())
-        cache.delete(self.helper.right._cache_key())
-
     def test_files_not_extracted(self):
         assert not self.helper.is_extracted()
 
@@ -391,6 +366,7 @@ class TestDiffHelper(TestCase):
         assert self.helper.is_extracted()
 
     def test_get_files(self):
+        self.helper.extract()
         assert self.helper.left.get_files() == (
             self.helper.get_files())
 
@@ -437,7 +413,6 @@ class TestDiffHelper(TestCase):
         self.helper.extract()
         self.change(self.helper.left.dest, 'asd')
         self.change(self.helper.right.dest, 'asd123')
-        self.clear_cache()
         self.helper.select('install.js')
         self.helper.left.selected['binary'] = True
         self.helper.right.selected['binary'] = True
@@ -454,7 +429,6 @@ class TestDiffHelper(TestCase):
         self.helper.extract()
         self.change(self.helper.left.dest, 'asd',
                     filename='__MACOSX/._dictionaries')
-        self.clear_cache()
         files = self.helper.get_files()
         assert files['__MACOSX/._dictionaries']['diff']
         assert files['__MACOSX']['diff']

@@ -105,4 +105,5 @@ jobs:
           RELEASE_IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
           PULUMI_ACCESS_TOKEN: ${{ steps.pulumi-auth.outputs.pulumi-access-token }}
           PULUMI_EXPERIMENTAL: "true"
+          PYTHONPATH: ${{ github.workspace }}
         run: .venv/bin/python ../scripts/deploy_production.py

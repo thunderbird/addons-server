@@ -184,7 +184,7 @@ class TestReviewLog(ReviewerTest):
 
         # But they should have 2 showing for someone with the right perms.
         self.grant_permission(self.user, 'Addons:ReviewUnlisted')
-        with self.assertNumQueries(23):  # FIXME: This is more than the upstream patch, it seems like an acceptable amount though.
+        with self.assertNumQueries(15):
             # 15 queries:
             # - 2 savepoints because of tests
             # - 2 user and its groups
@@ -208,8 +208,7 @@ class TestReviewLog(ReviewerTest):
         self.make_an_approval(amo.LOG.APPROVE_CONTENT, addon=addon_factory())
         self.make_an_approval(amo.LOG.REJECT_CONTENT, addon=addon_factory())
 
-        # FIXME: This previously did 15 queries. 31 seems like a lot, should look into optimizing this.
-        with self.assertNumQueries(31):
+        with self.assertNumQueries(23):
             response = self.client.get(self.url)
         assert response.status_code == 200
         doc = pq(response.content)
@@ -1354,6 +1353,16 @@ class TestPendingQueue(QueueTest):
 
     def test_results(self):
         self._test_results()
+
+    def test_default_order_puts_longest_wait_first(self):
+        for name, days in (('Pending One', 1), ('Pending Two', 2)):
+            self.get_addon_latest_version(self.addons[name]).update(
+                nomination=self.days_ago(days), _signal=False)
+        response = self.client.get(self.url)
+        assert response.status_code == 200
+        rows = pq(response.content)('#addon-queue .addon-row')
+        assert [int(row.attrib['data-addon']) for row in rows] == [
+            self.addons['Pending Two'].pk, self.addons['Pending One'].pk]
 
     def test_queue_layout(self):
         self._test_queue_layout('Updates',

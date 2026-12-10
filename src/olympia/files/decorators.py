@@ -1,4 +1,6 @@
 import functools
+import hashlib
+import os
 import traceback
 
 from datetime import datetime
@@ -6,7 +8,7 @@ from datetime import datetime
 from django import http
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied
 from django.shortcuts import get_object_or_404
-from django.utils.http import http_date, quote_etag
+from django.utils.http import quote_etag
 
 import olympia.core.logger
 
@@ -44,24 +46,35 @@ def allowed(request, file):
     raise http.Http404  # Not listed, not owner or admin.
 
 
-def _get_value(obj, key, value, cast=None):
-    obj = getattr(obj, 'left', obj)
-    key = obj.get_default(key)
-    obj.select(key)
-    if obj.selected:
-        value = obj.selected.get(value)
-        return cast(value) if cast else value
+def _ready_viewers(obj, key):
+    if not obj.load_index():
+        return ()
+    if isinstance(obj, DiffHelper):
+        left, right = obj.left, obj.right
+        key = left.get_default(key)
+        if (key in left.get_files() or
+                (not right.is_search_engine() and key in right.get_files())):
+            return (left, right)
+    elif obj.get_default(key) in obj.get_files():
+        return (obj,)
+    return ()
 
 
 def last_modified(request, obj, key=None, **kw):
-    return _get_value(obj, key, 'modified', datetime.fromtimestamp)
+    viewers = _ready_viewers(obj, key)
+    if viewers:
+        try:
+            modified = max(os.path.getmtime(viewer.index_path) for viewer in viewers)
+        except FileNotFoundError:
+            return None
+        return datetime.utcfromtimestamp(modified)
 
 
 def etag(request, obj, key=None, **kw):
-    value = _get_value(obj, key, 'sha256')
-    if value:
-        return quote_etag(value)
-    return value
+    viewers = _ready_viewers(obj, key)
+    if viewers:
+        parts = [viewer.archive_key for viewer in viewers] + [key or '']
+        return quote_etag(hashlib.sha256('\0'.join(parts).encode()).hexdigest())
 
 
 def file_view(func, **kwargs):
@@ -78,11 +91,7 @@ def file_view(func, **kwargs):
                 file_id, traceback.format_exc()))
             raise http.Http404
 
-        response = func(request, obj, *args, **kw)
-        if obj.selected:
-            response['ETag'] = quote_etag(obj.selected.get('sha256'))
-            response['Last-Modified'] = http_date(obj.selected.get('modified'))
-        return response
+        return func(request, obj, *args, **kw)
     return wrapper
 
 
@@ -100,12 +109,7 @@ def compare_file_view(func, **kwargs):
         except ObjectDoesNotExist:
             raise http.Http404
 
-        response = func(request, obj, *args, **kw)
-        if obj.left.selected:
-            response['ETag'] = quote_etag(obj.left.selected.get('sha256'))
-            response['Last-Modified'] = http_date(obj.left.selected
-                                                          .get('modified'))
-        return response
+        return func(request, obj, *args, **kw)
     return wrapper
 
 

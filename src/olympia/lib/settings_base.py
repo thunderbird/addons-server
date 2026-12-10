@@ -1167,6 +1167,8 @@ CELERY_TASK_ROUTES = {
     'olympia.bandwagon.tasks.delete_icon': {'queue': 'bandwagon'},
 
     # Reviewers
+    'olympia.files.tasks.prepare_file_viewer': {'queue': 'reviewers'},
+    'olympia.reviewers.tasks.prepare_review_archives': {'queue': 'reviewers'},
     'olympia.reviewers.tasks.add_commentlog': {'queue': 'reviewers'},
     'olympia.reviewers.tasks.add_versionlog': {'queue': 'reviewers'},
     'olympia.reviewers.tasks.approve_rereview': {'queue': 'reviewers'},
