@@ -12,9 +12,10 @@ import olympia.core.logger
 
 from olympia.addons import indexers as addons_indexer
 from olympia.amo.celery import task
+from olympia.amo.models import use_primary_db
 from olympia.amo.search import get_es
 from olympia.lib.es.utils import (
-    flag_reindexing_amo, is_reindexing_amo, timestamp_index,
+    flag_reindexing_amo, is_reindexing_amo, stats_index_lock, timestamp_index,
     unflag_reindexing_amo)
 from olympia.stats import search as stats_search
 
@@ -69,10 +70,10 @@ def flag_database(new_index, old_index, alias):
 
 
 @task
-def unflag_database():
+def unflag_database(**filters):
     """Unflag the database to indicate that the reindexing is over."""
     logger.info('Unflagging the database')
-    unflag_reindexing_amo()
+    unflag_reindexing_amo(**filters)
 
 
 def gather_index_data_tasks(alias, index):
@@ -123,6 +124,16 @@ class Command(BaseCommand):
             default=False),
 
     def handle(self, *args, **kwargs):
+        modules = get_modules(with_stats=kwargs.get('with_stats', False))
+        if stats_search in modules.values():
+            with use_primary_db(), stats_index_lock() as acquired:
+                if not acquired:
+                    raise CommandError('A stats import or rebuild is already running')
+                self.reindex(modules, **kwargs)
+        else:
+            self.reindex(modules, **kwargs)
+
+    def reindex(self, modules, **kwargs):
         """Reindexing work.
 
         Creates a task chain that creates new indexes
@@ -138,8 +149,6 @@ class Command(BaseCommand):
 
         self.stdout.write('Starting the reindexation')
 
-        modules = get_modules(with_stats=kwargs.get('with_stats', False))
-
         if kwargs.get('wipe', False):
             skip_confirmation = kwargs.get('noinput', False)
             confirm = ''
@@ -151,13 +160,13 @@ class Command(BaseCommand):
                     confirm = input('Please enter either "yes" or "no": ')
 
             if (confirm == 'yes' or skip_confirmation):
-                unflag_database()
+                unflag_database(alias__in=modules)
                 for index in set(modules.keys()):
                     ES.indices.delete(index, ignore=404)
             else:
                 raise CommandError("Aborted.")
         elif force:
-            unflag_database()
+            unflag_database(alias__in=modules)
 
         alias_actions = []
 
@@ -171,7 +180,9 @@ class Command(BaseCommand):
         self.stdout.write('Building the task chain')
 
         to_remove = []
+        new_indexes = []
         workflow = []
+        stats_flag = None
 
         # For each alias, we create a new time-stamped index.
         for alias, module in modules.items():
@@ -191,18 +202,18 @@ class Command(BaseCommand):
 
             # Create a new index, using the alias name with a timestamp.
             new_index = timestamp_index(alias)
+            new_indexes.append(new_index)
 
             # If old_index is None that could mean it's a full index.
             # In that case we want to continue index in it.
             if ES.indices.exists(alias):
                 old_index = alias
 
-            # Main chain for this alias: flag the database, then create the new
-            # index...
-            _chain = (
-                flag_database.si(new_index, old_index, alias) |
-                create_new_index.si(alias, new_index)
-            )
+            _chain = create_new_index.si(alias, new_index)
+            if module is stats_search:
+                stats_flag = (new_index, old_index, alias)
+            else:
+                _chain = flag_database.si(new_index, old_index, alias) | _chain
             # ... Then start indexing data. gather_index_data_tasks() is a
             # function returning a group of indexing tasks.
             index_data_tasks = gather_index_data_tasks(alias, new_index)
@@ -225,7 +236,7 @@ class Command(BaseCommand):
 
         # Chain that with a task that unflags the database - there's no need to
         # duplicate the indexing anymore.
-        workflow = workflow | unflag_database.si()
+        workflow = workflow | unflag_database.si(new_index__in=new_indexes)
 
         # Finish the chain by a task that deletes the old indexes, if any.
         if to_remove:
@@ -237,11 +248,15 @@ class Command(BaseCommand):
         os.environ['FORCE_INDEXING'] = '1'
 
         try:
+            if stats_flag is not None:
+                # The writer lock covers task gathering. Keep a database flag
+                # until the alias switch, even if this command exits first.
+                flag_database(*stats_flag)
             workflow.apply_async()
 
             if not getattr(settings, 'CELERY_ALWAYS_EAGER', False):
                 time.sleep(10)   # give celeryd some time to flag the DB
-            while is_reindexing_amo():
+            while is_reindexing_amo(new_index__in=new_indexes):
                 self.stdout.write('.')
                 self.stdout.flush()
                 time.sleep(5)

@@ -1,6 +1,8 @@
 import threading
 import time
+from datetime import date
 
+from django.conf import settings
 from django.core import management
 from django.core.management.base import CommandError
 from django.db import connection
@@ -16,8 +18,9 @@ from olympia.addons.models import AddonManager, AppSupport
 from olympia.amo.tests import ESTestCase, TestCase, addon_factory, create_switch
 from olympia.amo.urlresolvers import reverse
 from olympia.amo.utils import urlparams
-from olympia.lib.es.management.commands import bootstrap_stage_search
+from olympia.lib.es.management.commands import bootstrap_stage_search, reindex
 from olympia.lib.es.utils import is_reindexing_amo, unflag_reindexing_amo
+from olympia.stats.models import UpdateCount
 
 
 STAGE_SEARCH_URL = 'https://vpc-atn-stage-search-example.us-west-2.es.amazonaws.com'
@@ -305,3 +308,24 @@ class TestIndexCommandClassicAlgorithm(TestIndexCommand):
         assert settings['settings']['index']['similarity']['default'] == {
             'type': 'classic'
         }
+
+
+@override_settings(ENABLE_ADDON_STATS_INDEX=True, CELERY_ALWAYS_EAGER=True)
+class TestStatsReindexCommand(ESTestCase):
+    def test_rebuild_publishes_committed_stats(self):
+        addon = addon_factory()
+        days = (date(2026, 12, 2), date(2026, 12, 8))
+        for day in days:
+            UpdateCount.objects.create(addon=addon, date=day, count=42)
+
+        alias = settings.ES_INDEXES['stats']
+        with mock.patch.object(reindex, 'timestamp_index',
+                               side_effect=lambda alias: f'{alias}-rebuild'):
+            management.call_command('reindex', with_stats=True)
+
+        assert set(self.es.indices.get_alias(alias)) == {f'{alias}-rebuild'}
+        for day in days:
+            doc = self.es.get(index=alias, doc_type=UpdateCount.get_mapping_type(),
+                              id=f'{addon.pk}-{day}')
+            assert doc['_source']['count'] == 42
+        assert not is_reindexing_amo()

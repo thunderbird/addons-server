@@ -1,17 +1,21 @@
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import connection, router
 
 import pytest
 
 from olympia.amo.tests import addon_factory
+from olympia.lib.es.management.commands import reindex
+from olympia.lib.es.models import Reindexing
+from olympia.stats import tasks
 from olympia.stats.management.commands import import_addon_stats as importer
 from olympia.stats.models import UpdateCount
 
@@ -114,7 +118,8 @@ def test_retries_only_the_failed_index_and_imports_a_new_revision(handoffs, phas
     phases.write_metrics_totals.assert_has_calls([call(DAY), call(NEXT_DAY)])
     phases.write_average.assert_called_once()
 
-    phases.reset_mock(side_effect=True)
+    phases.reset_mock()
+    phases.index_counts.side_effect = None
     importer.consume(handoffs, 'bucket', checkpoint, first_day)
     assert phases.mock_calls == [call.index_counts(DAY)]
 
@@ -142,6 +147,7 @@ def test_imports_later_days_but_average_waits_for_missing_day(handoffs, phases, 
     phases.write_average.assert_called_once()
 
 
+@pytest.mark.django_db
 def test_production_cron_entry_points_use_the_handoff(handoffs, phases, settings, monkeypatch):
     settings.ATN_STATS_HANDOFF_BUCKET = 'handoff-bucket'
     settings.ATN_STATS_HANDOFF_FIRST_DAY = DAY
@@ -159,6 +165,81 @@ def test_production_cron_entry_points_use_the_handoff(handoffs, phases, settings
     checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
     assert json.loads(checkpoint.read_bytes())['completed'] == {DAY: 'revision'}
     catalog.assert_called_once()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_rebuild_cannot_gather_stats_during_an_import(settings, monkeypatch):
+    settings.ENABLE_ADDON_STATS_INDEX = True
+    gather = Mock()
+    monkeypatch.setattr(reindex, 'gather_index_data_tasks', gather)
+
+    def rebuild():
+        try:
+            call_command('reindex', with_stats=True, force=True)
+        finally:
+            connection.close()
+
+    def consume(*args, **kwargs):
+        # A second MySQL session must be excluded even before a flag exists.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pytest.raises(CommandError, match='stats import or rebuild is already running'):
+                executor.submit(rebuild).result(timeout=10)
+
+    monkeypatch.setattr(importer, 'consume', consume)
+    call_command('import_addon_stats', '--bucket=bucket', f'--first-day={DAY}')
+
+    gather.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_rebuild_indexes_update_counts_from_the_writer(monkeypatch):
+    count = UpdateCount.objects.create(addon=addon_factory(), date=DAY, count=42)
+    bulk = Mock()
+    monkeypatch.setattr(tasks, 'bulk_index', bulk)
+    replica = Mock(side_effect=AssertionError('Rebuild used the read router'))
+    monkeypatch.setattr(router, 'db_for_read', replica)
+
+    tasks.index_update_counts([count.pk], index='stats-rebuild')
+
+    replica.assert_not_called()
+    assert bulk.call_args[0][1][0]['count'] == 42
+
+
+@pytest.mark.django_db
+def test_import_waits_for_a_dispatched_rebuild(handoffs, phases, settings, monkeypatch):
+    settings.ENABLE_ADDON_STATS_INDEX = True
+    es = Mock()
+    es.indices.get_alias.return_value = {}
+    es.indices.exists.return_value = False
+    monkeypatch.setattr(reindex, 'ES', es)
+    monkeypatch.setattr(reindex, 'gather_index_data_tasks', Mock(return_value=Mock(tasks=[])))
+    workflow = MagicMock()
+    workflow.__or__.return_value = workflow
+    monkeypatch.setattr(reindex, 'group', Mock(return_value=workflow))
+
+    def dispatch():
+        assert Reindexing.objects.filter(alias=settings.ES_INDEXES['stats']).exists()
+        raise RuntimeError('Lost contact with the rebuild workers')
+
+    workflow.apply_async.side_effect = dispatch
+    with pytest.raises(RuntimeError, match='Lost contact'):
+        call_command('reindex', with_stats=True)
+
+    handoffs.ready(DAY)
+    monkeypatch.setattr(importer.boto3, 'client', Mock(return_value=handoffs))
+    args = ('--bucket=bucket', f'--first-day={DAY}')
+    call_command('import_addon_stats', *args)
+
+    assert phases.mock_calls == []
+    checkpoint = Path(settings.SHARED_STORAGE) / 'stats-pipeline' / 'completed.json'
+    assert not checkpoint.exists()
+
+    # The workflow removes its own flag after switching the stats alias.
+    stats_flag = Reindexing.objects.get(alias=settings.ES_INDEXES['stats'])
+    reindex.unflag_database(new_index__in=[stats_flag.new_index])
+    call_command('import_addon_stats', *args)
+
+    assert json.loads(checkpoint.read_bytes())['completed'] == {DAY: 'revision'}
 
 
 def test_concurrent_imports_share_an_exclusive_lock(tmp_path):

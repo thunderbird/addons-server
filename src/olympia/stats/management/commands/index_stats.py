@@ -81,7 +81,7 @@ def gather_index_stats_tasks(index, addons=None, dates=None):
             if not (limits['max'] or limits['min']):
                 continue
 
-            num_days = (limits['max'] - limits['min']).days
+            num_days = (limits['max'] - limits['min']).days + 1
             for start in range(0, num_days, STEP):
                 stop = start + STEP - 1
                 date_range = (limits['max'] - timedelta(days=stop),

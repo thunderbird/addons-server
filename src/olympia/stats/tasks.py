@@ -1,6 +1,6 @@
 import datetime
 
-from django.db import connection
+from django.db import DEFAULT_DB_ALIAS, connection
 from django.db.models import Max, Sum
 
 import six
@@ -162,10 +162,15 @@ def _get_metrics_jobs(date=None):
 
 @task
 def index_update_counts(ids, index=None, **kw):
-    index = index or search.get_alias()
-
     es = amo_search.get_es()
     qs = UpdateCount.objects.filter(id__in=ids)
+    alias = search.get_alias()
+    if index and index != alias:
+        # A rebuild selected these IDs on the writer. The replica may still
+        # have the old rows if an import just committed.
+        qs = qs.using(DEFAULT_DB_ALIAS)
+    index = index or alias
+
     if qs.exists():
         log.info('Indexing %s updates for %s.' % (qs.count(), qs[0].date))
     data = []

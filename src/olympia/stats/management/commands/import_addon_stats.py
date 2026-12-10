@@ -23,6 +23,7 @@ from olympia.addons.cron import calculate_addon_average_daily_users
 from olympia.amo.celery import app
 from olympia.amo.models import use_primary_db
 from olympia.core import logger
+from olympia.lib.es.utils import is_reindexing_amo, stats_index_lock
 from olympia.stats import tasks
 from olympia.stats.models import UpdateCount
 
@@ -345,7 +346,12 @@ class Command(BaseCommand):
                 with use_primary_db():
                     write_catalog_totals()
             else:
-                s3 = boto3.client('s3', region_name='us-west-2')
-                with use_primary_db(), synchronous_tasks():
-                    consume(s3, bucket, directory / 'completed.json', first_day,
-                            dry_run=dry_run, validate_only=options['validate_only'])
+                index_lock = nullcontext(True) if dry_run else stats_index_lock()
+                with use_primary_db(), index_lock as can_import:
+                    if not can_import or (not dry_run and is_reindexing_amo()):
+                        log.info('Deferring the stats import while a rebuild is active')
+                        return
+                    s3 = boto3.client('s3', region_name='us-west-2')
+                    with synchronous_tasks():
+                        consume(s3, bucket, directory / 'completed.json', first_day,
+                                dry_run=dry_run, validate_only=options['validate_only'])
