@@ -1,6 +1,7 @@
 """Run one-off ECS release tasks and verify the Celery rollout."""
 
 import os
+import shlex
 import subprocess
 import time
 
@@ -98,7 +99,11 @@ def check_task(
     log_group,
     log_prefix,
     before_start=None,
+    show_logs=False,
+    stop_on_timeout=False,
 ):
+    from botocore.exceptions import ClientError, WaiterError
+
     # Cancelled workflows can leave a task running. Let it finish before retrying.
     wait_for_tasks(ecs, cluster, service_tasks(ecs, cluster, startedBy=started_by), 180)
     if before_start is not None:
@@ -116,13 +121,17 @@ def check_task(
     (task,) = result["tasks"]
     arn = task["taskArn"]
     print(f"Waiting for {started_by} task {arn}", flush=True)
-    wait_for_tasks(ecs, cluster, [arn], 180)
+    try:
+        wait_for_tasks(ecs, cluster, [arn], 40 if stop_on_timeout else 180)
+    except WaiterError:
+        if stop_on_timeout:
+            ecs.stop_task(cluster=cluster, task=arn, reason=f"{started_by} timed out")
+        raise
     (task,) = ecs.describe_tasks(cluster=cluster, tasks=[arn])["tasks"]
     (result,) = (item for item in task["containers"] if item["name"] == container)
-    if result.get("exitCode") == 0:
+    passed = result.get("exitCode") == 0
+    if passed and not show_logs:
         return
-
-    from botocore.exceptions import ClientError
 
     try:
         events = logs.get_log_events(
@@ -134,36 +143,17 @@ def check_task(
             print(event["message"], flush=True)
     except ClientError as exc:
         print(f"Could not read the {started_by} task log: {exc}", flush=True)
+    if passed:
+        return
     raise RuntimeError(
         f"{started_by} failed: {task.get('stoppedReason')} {result.get('reason', '')}"
     )
 
 
-def run_migrations(ecs, logs, environment, network, definition, digest):
-    prefix = f"thunderbird-addons-{environment}"
-    arn, cron = task_container(ecs, definition, "cron")
-    if not cron["image"].endswith(f"@{digest}"):
-        raise RuntimeError("The migration task does not use the release image")
-    variables = {item["name"]: item["value"] for item in cron["environment"]}
-    flag = "READ_ONLY" if environment == "prod" else "BOOTSTRAP_SAFE"
-    read_only = variables.get(flag)
-    if environment == "stage" and read_only == "true":
-        print(f"Skipping database migrations for read-only {environment}", flush=True)
-        return
-    if read_only != "false":
-        raise RuntimeError("Migrations require a writable task definition")
-
-    # Stage owns the access-point root even before the app creates shared_storage.
-    lock_dir = "/var/addons/shared_storage" if environment == "prod" else "/var/addons"
+def migration_command(lock_dir):
     # Serialize retries on EFS even if ECS has not listed the earlier task yet.
     # Check the ledger before Schematic can initialize a database.
-    check_task(
-        ecs,
-        logs,
-        f"{prefix}-worker",
-        network,
-        arn,
-        "cron",
+    return shlex.join(
         [
             "flock",
             "--timeout",
@@ -173,11 +163,5 @@ def run_migrations(ecs, logs, environment, network, definition, digest):
             "-ec",
             "./schematic --version src/olympia/migrations && "
             "exec ./schematic src/olympia/migrations",
-        ],
-        started_by=f"atn-{environment}-database-migrations",
-        log_group=f"/ecs/{prefix}-cron",
-        log_prefix="cron",
-        before_start=lambda: assert_release_branch(
-            "production" if environment == "prod" else "master"
-        ),
+        ]
     )

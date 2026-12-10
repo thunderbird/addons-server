@@ -128,21 +128,17 @@ Resources:
                   - es:ListTags
                   - es:RemoveTags
                 Resource: !Sub arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/atn-stage-search
-              - Sid: RunStageReleaseTasks
+              - Sid: RunStageSearchBootstrap
                 Effect: Allow
                 Action: ecs:RunTask
-                Resource:
-                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-stage-search-bootstrap:*
-                  - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-stage-migrations:*
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-stage-search-bootstrap:*
                 Condition:
                   ArnEquals:
                     ecs:cluster: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/thunderbird-addons-stage-worker
-              - Sid: ReadStageReleaseTaskLogs
+              - Sid: ReadStageSearchBootstrapLogs
                 Effect: Allow
                 Action: logs:GetLogEvents
-                Resource:
-                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/thunderbird-addons-stage-cron:log-stream:search-bootstrap/search-bootstrap/*
-                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/thunderbird-addons-stage-cron:log-stream:cron/cron/*
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/thunderbird-addons-stage-cron:log-stream:search-bootstrap/search-bootstrap/*
               - Sid: RegisterStageRevisions
                 Effect: Allow
                 Action: [ecs:RegisterTaskDefinition, ecs:TagResource]

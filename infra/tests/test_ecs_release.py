@@ -41,30 +41,6 @@ class ReleaseTaskTests(TestCase):
             ],
         )
 
-    def test_read_only_stage_skips_migrations(self):
-        cron = {
-            "image": "repo@sha",
-            "environment": [{"name": "BOOTSTRAP_SAFE", "value": "true"}],
-        }
-        with (
-            patch.object(ecs_release, "task_container", return_value=("cron:2", cron)),
-            patch.object(ecs_release, "check_task") as run_task,
-        ):
-            ecs_release.run_migrations(Mock(), Mock(), "stage", {}, "cron", "sha")
-
-        run_task.assert_not_called()
-
-    def test_missing_write_flag_blocks_migrations(self):
-        cron = {"image": "repo@sha", "environment": []}
-        with (
-            patch.object(ecs_release, "task_container", return_value=("cron:2", cron)),
-            patch.object(ecs_release, "check_task") as run_task,
-            self.assertRaisesRegex(RuntimeError, "require a writable task definition"),
-        ):
-            ecs_release.run_migrations(Mock(), Mock(), "prod", {}, "cron", "sha")
-
-        run_task.assert_not_called()
-
 
 class WorkerBarrierTests(TestCase):
     def test_waits_for_old_workers_still_exiting_after_ecs_is_stable(self):
@@ -118,7 +94,7 @@ class WorkerBarrierTests(TestCase):
             ],
         )
 
-    def test_stage_rolls_the_worker_even_when_the_search_endpoint_is_unchanged(self):
+    def run_stage_release(self, migrate):
         stage = prepare_stage_search
         steps = Mock()
         boto3 = Mock()
@@ -131,7 +107,11 @@ class WorkerBarrierTests(TestCase):
             "services": [{"taskDefinition": "worker:1", "networkConfiguration": {}}],
         }
         container = {
-            "environment": [{"name": "STAGE_SEARCH_URL", "value": "same"}],
+            "environment": [
+                {"name": "STAGE_SEARCH_URL", "value": "same"},
+                {"name": "BOOTSTRAP_SAFE", "value": "true"},
+                {"name": "ATN_RUN_MIGRATIONS", "value": migrate},
+            ],
             "image": "repo@new",
             "command": ["manage", "bootstrap_stage_search"],
         }
@@ -141,7 +121,6 @@ class WorkerBarrierTests(TestCase):
                 stage,
                 boto3=boto3,
                 task_container=Mock(return_value=("revision", container)),
-                run_migrations=steps.migrate,
                 check_task=steps.bootstrap_search,
                 wait_for_worker=steps.wait_for_worker,
             ),
@@ -149,7 +128,27 @@ class WorkerBarrierTests(TestCase):
         ):
             stage.main(["release-worker"])
 
+        return steps
+
+    def test_writable_stage_runs_migrations_and_search_in_one_task_before_workers(self):
+        steps = self.run_stage_release("true")
+        command = steps.bootstrap_search.call_args.args[6]
+        self.assertEqual(command[-2:], ["manage", "bootstrap_stage_search"])
+        self.assertIn("BOOTSTRAP_SAFE=false", command[2])
+        self.assertIn("/var/addons/.schema-migrations.lock", command[2])
         self.assertEqual(
             [step[0] for step in steps.mock_calls],
-            ["migrate", "bootstrap_search", "release_worker", "wait_for_worker"],
+            ["bootstrap_search", "release_worker", "wait_for_worker"],
         )
+
+    def test_read_only_stage_still_bootstraps_search_and_rolls_workers(self):
+        steps = self.run_stage_release("false")
+        self.assertEqual(
+            steps.bootstrap_search.call_args.args[6],
+            ["manage", "bootstrap_stage_search"],
+        )
+        steps.release_worker.assert_called_once()
+
+    def test_stage_requires_an_explicit_migration_setting(self):
+        with self.assertRaisesRegex(RuntimeError, "Unexpected write mode"):
+            self.run_stage_release(None)

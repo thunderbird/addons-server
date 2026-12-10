@@ -9,8 +9,9 @@ import boto3
 import yaml
 
 from infra.scripts.ecs_release import (
+    assert_release_branch,
     check_task,
-    run_migrations,
+    migration_command,
     service_tasks,
     stopping_service_tasks,
     task_container,
@@ -114,10 +115,6 @@ def main(worker_release):
             "Stage search task does not use the release image and private endpoint."
         )
 
-    run_migrations(
-        ecs, logs, "stage", network, "thunderbird-addons-stage-migrations", digest
-    )
-
     (target,) = scaling.describe_scalable_targets(
         ServiceNamespace="ecs",
         ResourceIds=[WORKER_SCALING["ResourceId"]],
@@ -125,7 +122,23 @@ def main(worker_release):
     )["ScalableTargets"]
     paused = target["MinCapacity"] == 0 and target["SuspendedState"] == SCALING_PAUSED
     switch_backend = search_endpoint(worker) != endpoint
-    command = bootstrap["command"]
+    command = bootstrap["command"] + (["--rebuild"] if switch_backend else [])
+    environment = {item["name"]: item["value"] for item in bootstrap["environment"]}
+    migrate = environment.get("ATN_RUN_MIGRATIONS")
+    if environment.get("BOOTSTRAP_SAFE") != "true" or migrate not in ("true", "false"):
+        raise RuntimeError("Unexpected write mode in the stage search task definition")
+    if migrate == "true":
+        # Stage owns the access-point root before the app creates shared_storage.
+        # Give Schematic writer settings only for the migration command.
+        command = [
+            "bash",
+            "-ec",
+            "BOOTSTRAP_SAFE=false NETAPP_STORAGE_ROOT=/var/addons "
+            f"{migration_command('/var/addons')} && "
+            'exec ./docker/docker-entrypoint.sh "$@"',
+            CONTAINER,
+            *command,
+        ]
     try:
         if switch_backend:
             stop_worker(ecs, scaling)
@@ -136,10 +149,11 @@ def main(worker_release):
             network,
             task_definition,
             CONTAINER,
-            command + ["--rebuild"] if switch_backend else command,
+            command,
             started_by=STARTED_BY,
             log_group=LOG_GROUP,
             log_prefix=CONTAINER,
+            before_start=lambda: assert_release_branch("master"),
         )
         subprocess.run(worker_release, check=True)
         if switch_backend:

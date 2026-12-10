@@ -185,7 +185,6 @@ jobs:
             --target "${prefix}**aws:ec2/securityGroup:SecurityGroup::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:elasticsearch/domain:Domain::thunderbird-addons-stage-search-domain"
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-search-bootstrap"
-            --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-migrations"
           )
           worker_targets=(
             --target "${prefix}**aws:ecs/taskDefinition:TaskDefinition::thunderbird-addons-stage-worker-taskdef"

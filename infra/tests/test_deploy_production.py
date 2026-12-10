@@ -76,6 +76,46 @@ class ScheduleTests(unittest.TestCase):
         self.assertIs(error.exception, denied)
 
 
+class ProductionTaskTests(unittest.TestCase):
+    def test_writable_release_checks_storage_before_migrating_in_one_task(self):
+        ecs, logs = Mock(), Mock()
+        image = f"{deploy.REGISTRY}/{deploy.PROD_REPO}@candidate"
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "taskDefinitionArn": "cron:2",
+                "containerDefinitions": [
+                    {
+                        "name": "cron",
+                        "image": image,
+                        "environment": [{"name": "READ_ONLY", "value": "false"}],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "efsVolumeConfiguration": {
+                            "authorizationConfig": {"iam": "ENABLED"}
+                        }
+                    }
+                ],
+            }
+        }
+        with (
+            patch("boto3.client", side_effect=[ecs, logs]),
+            patch.object(
+                deploy, "cron_task_configuration", return_value=("cron:2", {})
+            ),
+            patch.object(deploy, "check_task") as check_task,
+        ):
+            deploy.check_storage("candidate", migrate=True)
+
+        check_task.assert_called_once()
+        command = check_task.call_args.args[6]
+        self.assertTrue(command[2].startswith('python3 -c "$1" && flock '))
+        self.assertIn("/var/addons/shared_storage/.schema-migrations.lock", command[2])
+        self.assertIs(command[-1], deploy.STORAGE_CHECK)
+        self.assertFalse(check_task.call_args.kwargs["stop_on_timeout"])
+
+
 class ProductionReleaseTests(unittest.TestCase):
     released = "sha256:" + "a" * 64
     candidate = "sha256:" + "b" * 64
@@ -113,7 +153,6 @@ class ProductionReleaseTests(unittest.TestCase):
             name: getattr(self.operations, name)
             for name in (
                 "apply_plan",
-                "migrate_database",
                 "verify_worker",
                 "verify_services",
                 "check_storage",
@@ -160,7 +199,7 @@ class ProductionReleaseTests(unittest.TestCase):
         self.assertEqual(
             calls[1:5],
             [
-                call.migrate_database(self.candidate),
+                call.check_storage(self.candidate, migrate=True),
                 call.apply_plan(
                     "Production Celery workers", "--target", deploy.WORKER_TARGET
                 ),
@@ -172,17 +211,16 @@ class ProductionReleaseTests(unittest.TestCase):
                 ),
             ],
         )
-        self.assertEqual(calls[8].args[1:], ("--target", deploy.SCHEDULE_TARGET))
+        self.assertEqual(calls[7].args[1:], ("--target", deploy.SCHEDULE_TARGET))
         self.assertEqual(
             [step[0] for step in calls],
             [
                 "apply_plan",
-                "migrate_database",
+                "check_storage",
                 "apply_plan",
                 "verify_worker",
                 "apply_plan",
                 "verify_services",
-                "check_storage",
                 "verify_public_search",
                 "apply_plan",
                 "verify_schedules",
@@ -211,11 +249,11 @@ class ProductionReleaseTests(unittest.TestCase):
 
         self.assertIs(error.exception, failure)
         self.operations.apply_plan.assert_called_once()
-        self.operations.migrate_database.assert_not_called()
+        self.operations.check_storage.assert_not_called()
         self.operations.verify_services.assert_not_called()
 
     def test_migration_failure_blocks_worker_and_web_releases(self):
-        self.operations.migrate_database.side_effect = RuntimeError("Migration failed")
+        self.operations.check_storage.side_effect = RuntimeError("Migration failed")
 
         with self.assertRaisesRegex(RuntimeError, "Migration failed"):
             deploy.main()
@@ -241,7 +279,9 @@ class ProductionReleaseTests(unittest.TestCase):
         with patch.object(deploy, "any_schedule_enabled", return_value=False):
             deploy.main()
 
-        self.operations.migrate_database.assert_not_called()
+        self.operations.check_storage.assert_called_once_with(
+            self.candidate, migrate=False
+        )
         self.operations.verify_worker.assert_not_called()
         self.assertEqual(self.plan_images, [self.candidate] * 2)
 

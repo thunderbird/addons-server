@@ -15,7 +15,8 @@ import yaml
 
 from infra.scripts.ecs_release import (
     assert_release_branch,
-    run_migrations,
+    check_task,
+    migration_command,
     wait_for_worker,
 )
 
@@ -44,8 +45,8 @@ SERVICES = {
     "versioncheck": "versioncheck",
 }
 
-# The standalone cron task mounts EFS with the same access point and identity as
-# the services. This check exercises NFS access without running Django or cron.
+# The cron task checks NFS access with the same access point and identity as
+# the services before applying any pending migrations.
 STORAGE_CHECK = """
 import os
 from pathlib import Path
@@ -355,79 +356,55 @@ def cron_task_configuration():
     return outputs["cron_task_definition_arn"], network
 
 
-def check_storage():
-    cluster = WORKER
+def check_storage(digest, *, migrate):
+    import boto3
+
+    ecs = boto3.client("ecs")
     task_definition, network = cron_task_configuration()
-    definition = aws(
-        "ecs", "describe-task-definition", "--task-definition", task_definition
-    )
+    definition = ecs.describe_task_definition(taskDefinition=task_definition)[
+        "taskDefinition"
+    ]
     if (
-        not definition["taskDefinition"]["volumes"][0]["efsVolumeConfiguration"][
-            "authorizationConfig"
-        ]["iam"]
+        not definition["volumes"][0]["efsVolumeConfiguration"]["authorizationConfig"][
+            "iam"
+        ]
         == "ENABLED"
     ):
         raise RuntimeError(
             "The storage check requires the production EFS access point and IAM"
         )
-    overrides = {
-        "containerOverrides": [
-            {"name": "cron", "command": ["python3", "-c", STORAGE_CHECK]}
+    (cron,) = (
+        item for item in definition["containerDefinitions"] if item["name"] == "cron"
+    )
+    if cron["image"] != f"{REGISTRY}/{PROD_REPO}@{digest}":
+        raise RuntimeError(f"Unexpected image in {task_definition}")
+    variables = {item["name"]: item["value"] for item in cron["environment"]}
+    if variables.get("READ_ONLY") != ("false" if migrate else "true"):
+        raise RuntimeError(f"Unexpected write mode in {task_definition}")
+    command = ["python3", "-c", STORAGE_CHECK]
+    if migrate:
+        command = [
+            "bash",
+            "-ec",
+            'python3 -c "$1" && ' + migration_command("/var/addons/shared_storage"),
+            "production-release-checks",
+            STORAGE_CHECK,
         ]
-    }
-    result = aws(
-        "ecs",
-        "run-task",
-        "--cluster",
-        cluster,
-        "--launch-type",
-        "FARGATE",
-        "--task-definition",
-        task_definition,
-        "--overrides",
-        json.dumps(overrides),
-        "--network-configuration",
-        json.dumps(network),
+    check_task(
+        ecs,
+        boto3.client("logs"),
+        WORKER,
+        network,
+        definition["taskDefinitionArn"],
+        "cron",
+        command,
+        started_by="atn-prod-release-checks",
+        log_group=f"/ecs/{PREFIX}cron",
+        log_prefix="cron",
+        before_start=assert_current_branch,
+        show_logs=True,
+        stop_on_timeout=not migrate,
     )
-    if result["failures"]:
-        raise RuntimeError(f"EFS check task failed to start: {result['failures']}")
-    (task,) = result["tasks"]
-    arn = task["taskArn"]
-    try:
-        run("aws", "ecs", "wait", "tasks-stopped", "--cluster", cluster, "--tasks", arn)
-    except subprocess.CalledProcessError:
-        aws(
-            "ecs",
-            "stop-task",
-            "--cluster",
-            cluster,
-            "--task",
-            arn,
-            "--reason",
-            "EFS check timed out",
-        )
-        raise
-    result = aws("ecs", "describe-tasks", "--cluster", cluster, "--tasks", arn)
-    (task,) = result["tasks"]
-    container = next(
-        (item for item in task["containers"] if item["name"] == "cron"), {}
-    )
-    if container.get("exitCode") is not None:
-        task_id = arn.rsplit("/", 1)[-1]
-        events = aws(
-            "logs",
-            "get-log-events",
-            "--log-group-name",
-            f"/ecs/{PREFIX}cron",
-            "--log-stream-name",
-            f"cron/cron/{task_id}",
-        )["events"]
-        for event in events:
-            print(event["message"], flush=True)
-    if container.get("exitCode") != 0:
-        raise RuntimeError(
-            f"EFS check failed: {task.get('stoppedReason')} {container.get('reason', '')}"
-        )
 
 
 def get_schedule(name):
@@ -462,20 +439,6 @@ def verify_schedules(resources, digest, enabled):
             raise RuntimeError(f"Unexpected cron revision in {name}")
         if schedule["State"] != ("ENABLED" if enabled else "DISABLED"):
             raise RuntimeError(f"Unexpected state in schedule {name}")
-
-
-def migrate_database(digest):
-    import boto3
-
-    task_definition, network = cron_task_configuration()
-    run_migrations(
-        boto3.client("ecs"),
-        boto3.client("logs"),
-        "prod",
-        network,
-        task_definition,
-        digest,
-    )
 
 
 def verify_worker(digest):
@@ -546,7 +509,7 @@ def main():
             "--exclude",
             SCHEDULE_TARGET,
         )
-        migrate_database(candidate)
+        check_storage(candidate, migrate=True)
 
     if deployment["workersEnabled"]:
         apply_plan("Production Celery workers", "--target", WORKER_TARGET)
@@ -557,7 +520,8 @@ def main():
     )
     verify_services(candidate, minimums, deployment["writable"])
     os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
-    check_storage()
+    if not deployment["writable"]:
+        check_storage(candidate, migrate=False)
     search_error = verify_public_search() if deployment["servicesEnabled"] else None
     apply_plan("Production schedules", "--target", SCHEDULE_TARGET)
     verify_schedules(resources, candidate, deployment["schedulesEnabled"])
