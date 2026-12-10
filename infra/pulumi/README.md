@@ -321,9 +321,6 @@ and running tasks have cleared before rerunning
 `manage reindex --with-stats --force`. Imports resume after the stats alias
 switches.
 
-Automatic rollback restores the prior cron commands and timings with the
-previous image. Schedules introduced by the failed deploy stay disabled.
-
 To pause imports, disable `thunderbird-addons-prod-update-addon-daily-users`
 and `thunderbird-addons-prod-update-global-totals` in EventBridge Scheduler
 under the `thunderbird-addons-prod-cron` group in `us-west-2`. Wait for any
@@ -348,18 +345,12 @@ for ECS stability and verifies the search task's write mode.
 
 The release applies infrastructure, ECS task definitions and services in one
 saved Pulumi plan. It updates cron schedules after the ECS and EFS checks.
-On rollback, the workflow restores the previous image using the current
-infrastructure configuration, including any newly dedicated task definitions.
-A failed apply can also block the targeted rollback if an ECS resource needs
-new infrastructure that was never created. Check the running ECS task
-definitions and schedule revisions if rollback fails.
 
 The workflow records the image digest in Parameter Store after ECS, EFS, cron
-and search verification. It uses that digest for previews and to restore the
-previous image if a rollout fails. A connection, rate limit, or gateway error
-in the search probe fails the workflow with the running digest recorded. A manual
-dispatch previews by default. Choose `apply` to build and deploy from
-`production`.
+and search verification. It uses that digest for subsequent previews. A
+connection, rate limit, or gateway error in the search probe fails the workflow
+with the running digest recorded. A manual dispatch previews by default.
+Choose `apply` to build and deploy from `production`.
 
 ### Rehearsal and cutover settings
 
