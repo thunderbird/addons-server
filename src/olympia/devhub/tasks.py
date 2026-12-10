@@ -242,7 +242,8 @@ def validate_file(file_id, **kwargs):
         return json.dumps(validate_file_path(
             akismet_results=[],
             id_or_path=file_.current_file_path,
-            channel=file_.version.channel))
+            channel=file_.version.channel,
+            is_experiment=file_.is_experiment))
 
 
 @task

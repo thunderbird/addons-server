@@ -372,7 +372,7 @@ def side_nav(context, addon_type, category=None):
     app = context['request'].APP.id
     cat = str(category.id) if category else 'all'
     cache_key = make_key(
-        'side-nav-%s-%s-%s' % (app, addon_type, cat),
+        'side-nav-v2-%s-%s-%s' % (app, addon_type, cat),
         # We have potentially very long names in the cache-key,
         # normalize to not hit any memcached key-limits
         normalize=True)
@@ -405,7 +405,7 @@ def _side_nav(context, addon_type, cat):
 @jinja2.contextfunction
 def site_nav(context):
     app = context['request'].APP.id
-    cache_key = make_key('site-nav-%s' % app, normalize=True)
+    cache_key = make_key('site-nav-v2-%s' % app, normalize=True)
     return cache_get_or_set(cache_key, lambda: _site_nav(context))
 
 

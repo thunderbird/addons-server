@@ -129,6 +129,25 @@ def data_access(project, role_name, role_type, config, access_point, writable):
         f":file-system/{config['filesystem_id']}"
     )
     bucket_arn = f"arn:aws:s3:::{config['stats_bucket']}"
+    handoff_access = []
+    if role_type == "cron":
+        handoff_bucket = f"arn:aws:s3:::{config['stats_handoff']['bucket']}"
+        handoff_access = [
+            {
+                "Effect": "Allow",
+                "Action": "s3:ListBucket",
+                "Resource": handoff_bucket,
+                "Condition": {"StringEquals": {"s3:prefix": "prod/atn/ready/"}},
+            },
+            {
+                "Effect": "Allow",
+                "Action": "s3:GetObject",
+                "Resource": [
+                    f"{handoff_bucket}/prod/atn/ready/*",
+                    f"{handoff_bucket}/prod/atn/artifacts/*",
+                ],
+            },
+        ]
     efs_actions = ["elasticfilesystem:ClientMount"]
     if writable:
         efs_actions.append("elasticfilesystem:ClientWrite")
@@ -172,6 +191,7 @@ def data_access(project, role_name, role_type, config, access_point, writable):
                             "Action": "s3:GetObject",
                             "Resource": f"{bucket_arn}/amo_stats/*",
                         },
+                        *handoff_access,
                     ],
                 }
             )
@@ -268,15 +288,16 @@ def fargate_service(
                 "awslogs-stream-prefix": "ecs",
             },
         }
-    task = aws.ecs.TaskDefinition(
-        f"{name}-taskdef",
-        family=name,
+    task_definition_args = dict(
         tags=tags,
         execution_role_arn=execution_role.arn,
         container_definitions=pulumi.Output.json_dumps(list(containers.values())),
         skip_destroy=True,
         opts=pulumi.ResourceOptions(depends_on=[execution_policy]),
         **task_config,
+    )
+    task = aws.ecs.TaskDefinition(
+        f"{name}-taskdef", family=name, **task_definition_args
     )
     service = aws.ecs.Service(
         name,
@@ -305,6 +326,7 @@ def fargate_service(
         "cluster": cluster,
         "service": service,
         "task_definition": task,
+        "task_definition_args": task_definition_args,
         "fargate_service_alb": alb,
     }
 

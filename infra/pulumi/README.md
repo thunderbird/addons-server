@@ -26,9 +26,11 @@ pulumi stack select thunderbird/thunderbird-addons/stage
 
 A pull request targeting `master` builds the image and runs the application tests.
 A push to `master` publishes the image and starts the stage deploy job in the same
-workflow run. The job uses the pushed digest for web, search, worker, VersionCheck and
-cron. It refreshes and previews the stage release resources, applies the saved
-plan and checks the running tasks and `/__version__` against the publication.
+workflow run. Writable releases run pending Schematic migrations in a one-off
+Fargate task. The job waits for the new Celery workers to pass their health checks
+and for the old workers to exit before updating web, search, VersionCheck and
+schedules. It checks the running tasks and `/__version__` against the published
+digest.
 
 ### Web traffic and downloads
 
@@ -73,9 +75,8 @@ subnets and the stage EFS mount security group. The deploy job manages the
 filesystem, access point and mount targets. The mount security group and its
 ingress rules are provisioned with the stage network.
 
-Apply the template before merging the first search release. The deploy role
-needs permission to create the stage search service, its target group and rules
-on the stage web listener.
+Apply the updated template before enabling the migration workflow. The stage
+deploy role needs permission to run the one-off migration task and read its logs.
 
 Pulumi deregisters the previous ECS task definition after replacing it.
 AWS authorizes deregistration at the account and region level. The role can
@@ -260,13 +261,76 @@ it from the reviewed `master` commit once stage passes.
 
 Apply the template separately with IAM administrator credentials. GitHub
 Actions can create the bounded application runtime roles. The deployment role
-and its policies are managed by this template.
+and its policies are managed by this template. Apply the updated template before
+enabling the migration workflow so it can inspect tasks in the worker cluster.
 
 ```bash
 aws cloudformation deploy --region us-west-2 \
   --stack-name thunderbird-addons-prod-gha-deploy \
   --template-file prod-deploy-role.yaml --capabilities CAPABILITY_NAMED_IAM
 ```
+
+### Addon statistics
+
+The hourly production `update-addon-daily-users` schedule imports ready S3
+handoffs, indexes the imported days and recalculates their totals. The average
+uses the writer and waits for all required days in the current 12-day window.
+Each phase is checkpointed by day and revision in EFS at
+`/var/addons/shared_storage/stats-pipeline/completed.json` so the next task can
+retry failed work. The independent 00:40 UTC `update-global-totals` job records
+point-in-time catalog counts in UTC. The scheduled commands time out after
+two hours for imports and 30 minutes for catalog totals.
+
+#### Move the schedules from EC2 to ECS
+
+1. Apply the IAM template above so the cron task can read `prod/atn/ready/`
+   and `prod/atn/artifacts/`. Schedule the transfer after the day's catalog
+   totals have run, with time to verify ECS before the next 00:40 UTC run.
+2. On `atn-admincron`, disable both legacy timers before pushing the importer
+   to the `production` branch. Let in-flight services finish. Confirm both
+   timers are disabled and neither service is running before deploying.
+
+   ```bash
+   sudo systemctl disable --now stats-atn.timer stats-atn-catalog.timer
+   systemctl is-enabled stats-atn.timer stats-atn-catalog.timer
+   systemctl is-active stats-atn.service stats-atn-catalog.service
+   ```
+
+3. Check `/home/centos/stats-state/completed.json` on `atn-admincron`. The
+   ECS import starts on December 8, 2026, after the legacy checkpoint through
+   December 7. Deploy from `production`. The workflow updates the schedules
+   after verifying the new task definitions and EFS access.
+4. Run `manage import_addon_stats --dry-run` in the production cron task to
+   verify pending files. Use `--validate-only --day=2026-12-07` to compare a
+   legacy import and roll back the comparison transaction. Check the first
+   successful ECS import, its search documents, totals and average daily users,
+   and the first ECS catalog run before retiring the old units.
+5. Archive the legacy checkpoint and the four `stats-atn` and `stats-atn-catalog`
+   unit files in `/etc/systemd/system`. Remove those unit files, run
+   `sudo systemctl daemon-reload`, and confirm that
+   `systemctl list-timers --all 'stats-atn*'` is empty. The old
+   `thunderbird-stats-atn:current` image can then be removed from `atn-admincron`.
+
+#### Correct a day or pause imports
+
+Use `manage import_addon_stats --day=YYYY-MM-DD --dry-run` to check a historical
+handoff. Run the command with that same `--day` to apply a revised handoff only
+for that date. The next scheduled import refreshes average daily users when
+the required dates are ready.
+
+If an interrupted stats rebuild leaves its flag set, confirm that its queued
+and running tasks have cleared before rerunning
+`manage reindex --with-stats --force`. Imports resume after the stats alias
+switches.
+
+To pause imports, disable `thunderbird-addons-prod-update-addon-daily-users`
+and `thunderbird-addons-prod-update-global-totals` in EventBridge Scheduler
+under the `thunderbird-addons-prod-cron` group in `us-west-2`. Wait for any
+running stats cron tasks to exit. A successful production deploy reconciles
+the schedules, including those paused manually. Before re-enabling
+the legacy timers, reconcile the archived EC2 checkpoint with the completed
+revisions in the EFS checkpoint. A production deploy with the importer resumes
+the ECS schedules after the legacy timers are disabled and drained again.
 
 ### Deploy the stack and release images
 
@@ -281,12 +345,25 @@ counts at or above the minimum. The production search service also preserves
 its running capacity at or above the configured minimum. The workflow waits
 for ECS stability and verifies the search task's write mode.
 
+For writable releases, the workflow prepares infrastructure and task definitions
+and runs pending Schematic migrations before changing services. It rolls enabled
+Celery workers first and waits for the new tasks to pass their health checks and
+for the old tasks to exit.
+It then applies the full application plan and updates cron schedules after the ECS
+and EFS checks. A failed migration or worker rollout stops the release before web
+is updated.
+
+The migration task uses the release image and the environment's writer database
+credentials, which must be able to apply the pending SQL and update `schema_version`.
+The task holds a lock on the shared filesystem while applying migrations.
+Write migrations that can run while services from the preceding release are live.
+Keep new Celery workers compatible with messages that the preceding release queued.
+
 The workflow records the image digest in Parameter Store after ECS, EFS, cron
-and search verification. It uses that digest for previews and to restore the
-previous image if a rollout fails. A connection, rate limit, or gateway error
-in the search probe fails the workflow with the running digest recorded. A manual
-dispatch previews by default. Choose `apply` to build and deploy from
-`production`.
+and search verification. It uses that digest for subsequent previews. A
+connection, rate limit, or gateway error in the search probe fails the workflow
+with the running digest recorded. A manual dispatch previews by default.
+Choose `apply` to build and deploy from `production`.
 
 ### Rehearsal and cutover settings
 

@@ -63,6 +63,17 @@ Resources:
             Action: s3:GetObject
             Resource: !Sub arn:${AWS::Partition}:s3:::versioncheck-athena-results/amo_stats/*
           - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}
+            Condition:
+              StringEquals:
+                s3:prefix: prod/atn/ready/
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}/prod/atn/ready/*
+              - !Sub arn:${AWS::Partition}:s3:::thunderbird-stats-${AWS::AccountId}/prod/atn/artifacts/*
+          - Effect: Allow
             Action: ecs:RunTask
             Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-prod-cron:*
             Condition:
@@ -512,17 +523,24 @@ Resources:
             Effect: Allow
             Action: [ecs:CreateService, ecs:DescribeServices, ecs:UpdateService, ecs:TagResource, ecs:UntagResource]
             Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/thunderbird-addons-prod-*/thunderbird-addons-prod-*
-          - Sid: RunStorageCheck
+          - Sid: RunReleaseTasks
             Effect: Allow
             Action: ecs:RunTask
             Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/thunderbird-addons-prod-cron:*
             Condition:
               ArnEquals:
                 ecs:cluster: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/thunderbird-addons-prod-worker
-          - Sid: ReadStorageCheckTask
+          - Sid: ReadWorkerClusterTasks
             Effect: Allow
             Action: [ecs:DescribeTasks, ecs:StopTask]
             Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/thunderbird-addons-prod-worker/*
+          - Sid: ListWorkerClusterTasks
+            Effect: Allow
+            Action: ecs:ListTasks
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                ecs:cluster: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/thunderbird-addons-prod-worker
           - Sid: ConfigureEcsScaling
             Effect: Allow
             Action:

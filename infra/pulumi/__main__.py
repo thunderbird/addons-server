@@ -1270,6 +1270,48 @@ def main():
             tags=project.common_tags,
         )
 
+        web_listener = web_alb.resources["listeners"]["web"]
+        services_host = {"host_header": {"values": ["services.addons.thunderbird.net"]}}
+        # Search API rules run before the allowlist, and HTML search rules run after it.
+        services_allow = aws.lb.ListenerRule(
+            f"{project.name_prefix}-services-allowed-paths",
+            listener_arn=web_listener.arn,
+            priority=20,
+            conditions=[
+                services_host,
+                {
+                    "path_pattern": {
+                        "values": ["/api/*", "/*/downloads/*", "/robots.txt"]
+                    }
+                },
+            ],
+            actions=[
+                {
+                    "type": "forward",
+                    "target_group_arn": web_alb.resources["target_groups"]["web"].arn,
+                },
+            ],
+            tags=project.common_tags,
+        )
+        aws.lb.ListenerRule(
+            f"{project.name_prefix}-services-deny-other-paths",
+            listener_arn=web_listener.arn,
+            priority=21,
+            conditions=[services_host],
+            actions=[
+                {
+                    "type": "fixed-response",
+                    "fixed_response": {
+                        "content_type": "text/plain",
+                        "message_body": "Forbidden",
+                        "status_code": "403",
+                    },
+                },
+            ],
+            tags=project.common_tags,
+            opts=pulumi.ResourceOptions(depends_on=[services_allow]),
+        )
+
     search_config = resources.get("aws:ecs:Service", {}).get("search")
     if search_config:
         web = fargate_services["web"]
@@ -1288,21 +1330,32 @@ def main():
             health_check=web_endpoint["health_check"],
             tags=search_tags,
         )
+        rule_priorities = search_config.get("rule_priorities", {})
         search_rules = [
             aws.lb.ListenerRule(
                 f"{search_name}-{group}",
                 listener_arn=web_listener.arn,
+                priority=rule_priorities.get(group),
                 conditions=[{"path_pattern": {"values": paths}}],
                 actions=[{"type": "forward", "target_group_arn": search_group.arn}],
                 tags=search_tags,
             )
             for group, paths in search_config["paths"].items()
         ]
+        search_task = web["task_definition"]
+        if prod:
+            task_args = {
+                **web["task_definition_args"],
+                **search_config["task_definition"],
+            }
+            search_task = aws.ecs.TaskDefinition(
+                f"{search_name}-taskdef", family=search_name, **task_args
+            )
         aws.ecs.Service(
             search_name,
             name=search_name,
             cluster=web["cluster"].arn,
-            task_definition=web["task_definition"].arn,
+            task_definition=search_task.arn,
             desired_count=search_config.get("desired_count", 1)
             if services_enabled
             else 0,
@@ -1533,6 +1586,20 @@ def main():
         # ---------------------------------------------------------------------
         # Lightweight task definition for management commands
         # Command here is overridden per schedule via container overrides
+        stats_handoff_environment = (
+            [
+                {
+                    "name": "ATN_STATS_HANDOFF_BUCKET",
+                    "value": prod_config["stats_handoff"]["bucket"],
+                },
+                {
+                    "name": "ATN_STATS_HANDOFF_FIRST_DAY",
+                    "value": prod_config["stats_handoff"]["first_day"],
+                },
+            ]
+            if prod
+            else []
+        )
         cron_container_def = pulumi.Output.json_dumps(
             [
                 {
@@ -1557,6 +1624,7 @@ def main():
                         },
                         *task_environment(writable),
                         *dependency_environment,
+                        *stats_handoff_environment,
                     ],
                     "logConfiguration": {
                         "logDriver": "awslogs",
@@ -1570,9 +1638,7 @@ def main():
             ]
         )
 
-        cron_task_definition = aws.ecs.TaskDefinition(
-            f"{project.name_prefix}-cron",
-            family=f"{project.name_prefix}-cron",
+        cron_task_args = dict(
             cpu="512",  # 0.5 vCPU - probably sufficient for management commands
             memory="1024",  # 1 GB
             network_mode="awsvpc",
@@ -1580,7 +1646,6 @@ def main():
             execution_role_arn=cron_execution_role.arn,
             task_role_arn=cron_task_role.arn,
             container_definitions=cron_container_def,
-            skip_destroy=True if prod else None,
             volumes=[
                 aws.ecs.TaskDefinitionVolumeArgs(
                     name="addons-efs",
@@ -1613,6 +1678,19 @@ def main():
                 else efs_mount_targets or None,
             ),
         )
+        cron_name = f"{project.name_prefix}-cron"
+        cron_task_definition = aws.ecs.TaskDefinition(
+            cron_name,
+            family=cron_name,
+            skip_destroy=True if prod else None,
+            **cron_task_args,
+        )
+        if not prod:
+            # Keep the current cron revision active until stage updates its schedules.
+            migration_name = f"{project.name_prefix}-migrations"
+            aws.ecs.TaskDefinition(
+                migration_name, family=migration_name, **cron_task_args
+            )
 
         # Run index initialization before ECS switches the web and worker services.
         if not prod:

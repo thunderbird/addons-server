@@ -977,6 +977,9 @@ CACHE_MIDDLEWARE_KEY_PREFIX = CACHE_KEY_PREFIX
 CACHE_CONTROL_MAX_AGE = 60 * 60
 FETCH_BY_ID = True
 
+# Keep parsed product details in the worker for compatibility lookups.
+PROD_DETAILS_STORAGE = 'olympia.lib.product_details_backend.NoCachePDFileStorage'
+
 # Number of seconds a count() query should be cached.  Keep it short because
 # it's not possible to invalidate these queries.
 CACHE_COUNT_TIMEOUT = 60
@@ -1830,6 +1833,8 @@ FXA_SQS_AWS_WAIT_TIME = 20  # Seconds.
 
 AWS_STATS_S3_BUCKET = env('AWS_STATS_S3_BUCKET', default=None)
 AWS_STATS_S3_PREFIX = env('AWS_STATS_S3_PREFIX', default='amo_stats')
+ATN_STATS_HANDOFF_BUCKET = env('ATN_STATS_HANDOFF_BUCKET', default=None)
+ATN_STATS_HANDOFF_FIRST_DAY = env('ATN_STATS_HANDOFF_FIRST_DAY', default=None)
 
 MIGRATED_LWT_DEFAULT_OWNER_EMAIL = 'addons-team+landfill-account@mozilla.com'
 

@@ -13,6 +13,11 @@ from urllib.request import urlopen
 
 import yaml
 
+from infra.scripts.ecs_release import (
+    assert_release_branch,
+    run_migrations,
+    wait_for_worker,
+)
 
 PARAMETER = "/atn/prod/released-image-digest"
 SECRET_PREFIX = "atn/prod/fargate"
@@ -22,14 +27,9 @@ PREFIX = "thunderbird-addons-prod-"
 URN = "urn:pulumi:prod::thunderbird-addons::"
 TASK_DEFINITION = "aws:ecs/taskDefinition:TaskDefinition"
 SCHEDULE_TARGET = f"{URN}**aws:scheduler/schedule:Schedule::{PREFIX}*"
-RELEASE_TASK_DEFINITIONS = f"{URN}{TASK_DEFINITION}::{PREFIX}*"
-RELEASE_SERVICES = f"{URN}aws:ecs/service:Service::{PREFIX}*"
-RELEASE_TARGETS = (
-    "--target",
-    RELEASE_TASK_DEFINITIONS,
-    "--target",
-    RELEASE_SERVICES,
-)
+SERVICE_TARGET = f"{URN}**aws:ecs/service:Service::{PREFIX}*"
+WORKER = f"{PREFIX}worker"
+WORKER_TARGET = f"{URN}**aws:ecs/service:Service::{WORKER}"
 ALLOWED_OPERATIONS = {"same", "read", "refresh", "create", "update"}
 TASK_REPLACEMENTS = {"replace", "create-replacement", "delete-replaced"}
 AUTOSCALING_DELETES = {
@@ -108,12 +108,7 @@ def pulumi(*args, capture=False):
 
 
 def assert_current_branch():
-    ref = "refs/heads/production"
-    head = run("git", "ls-remote", "--exit-code", "origin", ref, capture=True).split()[
-        0
-    ]
-    if os.environ["GITHUB_REF"] != ref or head != os.environ["GITHUB_SHA"]:
-        raise RuntimeError("A newer production commit has superseded this deployment")
+    assert_release_branch("production")
 
 
 def read_released_image():
@@ -168,7 +163,7 @@ def check_image(digest):
     )
 
 
-def apply_plan(label, *targets, apply=True, rollback=False):
+def apply_plan(label, *targets, apply=True):
     print(f"::group::{label}", flush=True)
     try:
         with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temporary:
@@ -218,8 +213,7 @@ def apply_plan(label, *targets, apply=True, rollback=False):
                         f"Unexpected plan operation: {operation} on {step['urn']}"
                     )
             if apply:
-                if not rollback:
-                    assert_current_branch()
+                assert_current_branch()
                 pulumi(
                     "up",
                     *targets,
@@ -349,10 +343,21 @@ def verify_public_search():
     return None
 
 
-def check_storage():
-    cluster = PREFIX + "worker"
+def cron_task_configuration():
     outputs = json.loads(pulumi("stack", "output", "--json", capture=True))
-    task_definition = outputs["cron_task_definition_arn"]
+    network = {
+        "awsvpcConfiguration": {
+            "subnets": outputs["private_subnet_ids"],
+            "securityGroups": [outputs["production_worker_security_group_id"]],
+            "assignPublicIp": "DISABLED",
+        }
+    }
+    return outputs["cron_task_definition_arn"], network
+
+
+def check_storage():
+    cluster = WORKER
+    task_definition, network = cron_task_configuration()
     definition = aws(
         "ecs", "describe-task-definition", "--task-definition", task_definition
     )
@@ -370,13 +375,6 @@ def check_storage():
             {"name": "cron", "command": ["python3", "-c", STORAGE_CHECK]}
         ]
     }
-    networking = {
-        "awsvpcConfiguration": {
-            "subnets": outputs["private_subnet_ids"],
-            "securityGroups": [outputs["production_worker_security_group_id"]],
-            "assignPublicIp": "DISABLED",
-        }
-    }
     result = aws(
         "ecs",
         "run-task",
@@ -389,7 +387,7 @@ def check_storage():
         "--overrides",
         json.dumps(overrides),
         "--network-configuration",
-        json.dumps(networking),
+        json.dumps(network),
     )
     if result["failures"]:
         raise RuntimeError(f"EFS check task failed to start: {result['failures']}")
@@ -432,19 +430,58 @@ def check_storage():
         )
 
 
+def get_schedule(name):
+    return aws(
+        "scheduler",
+        "get-schedule",
+        "--group-name",
+        f"{PREFIX}cron",
+        "--name",
+        PREFIX + name,
+    )
+
+
+def any_schedule_enabled(names):
+    for name in names:
+        try:
+            if get_schedule(name)["State"] == "ENABLED":
+                return True
+        except subprocess.CalledProcessError as error:
+            if "(ResourceNotFoundException)" not in (error.stderr or ""):
+                raise
+    return False
+
+
 def verify_schedules(resources, digest, enabled):
-    group = f"{PREFIX}cron"
     outputs = json.loads(pulumi("stack", "output", "--json", capture=True))
     task_definition = outputs["cron_task_definition_arn"]
     verify_task_definition(task_definition, digest)
     for name in resources["aws:scheduler:ScheduledTasks"]:
-        schedule = aws(
-            "scheduler", "get-schedule", "--group-name", group, "--name", PREFIX + name
-        )
+        schedule = get_schedule(name)
         if schedule["Target"]["EcsParameters"]["TaskDefinitionArn"] != task_definition:
             raise RuntimeError(f"Unexpected cron revision in {name}")
         if schedule["State"] != ("ENABLED" if enabled else "DISABLED"):
             raise RuntimeError(f"Unexpected state in schedule {name}")
+
+
+def migrate_database(digest):
+    import boto3
+
+    task_definition, network = cron_task_configuration()
+    run_migrations(
+        boto3.client("ecs"),
+        boto3.client("logs"),
+        "prod",
+        network,
+        task_definition,
+        digest,
+    )
+
+
+def verify_worker(digest):
+    import boto3
+
+    wait_for_worker(boto3.client("ecs"), WORKER, digest)
 
 
 def main():
@@ -457,11 +494,9 @@ def main():
     if apply and not candidate:
         raise RuntimeError("A production apply requires an image built by this run")
     digest = released or candidate or ""
-    check_image(digest)
+    check_image(candidate if apply else digest)
     if not released:
         os.environ["ATN_PROD_BOOTSTRAP"] = "true"
-    if candidate and candidate != digest:
-        check_image(candidate)
 
     os.environ["ATN_PROD_IMAGE_DIGEST"] = digest
     try:
@@ -488,76 +523,46 @@ def main():
         apply_plan("Production infrastructure preview", apply=False)
         return
 
-    if released and not deployment["workersEnabled"]:
-        for name in resources["aws:scheduler:ScheduledTasks"]:
-            schedule = aws(
-                "scheduler",
-                "get-schedule",
-                "--group-name",
-                f"{PREFIX}cron",
-                "--name",
-                PREFIX + name,
-            )
-            if schedule["State"] == "ENABLED":
-                apply_plan("Pause production schedules", "--target", SCHEDULE_TARGET)
-                verify_schedules(resources, digest, enabled=False)
-                break
+    if (
+        released
+        and not deployment["workersEnabled"]
+        and any_schedule_enabled(resources["aws:scheduler:ScheduledTasks"])
+    ):
+        apply_plan("Pause production schedules", "--target", SCHEDULE_TARGET)
+        verify_schedules(resources, digest, enabled=False)
 
-    new_image = candidate != digest
-    if new_image:
-        # Prepare dependencies while the services and cron keep serving the current image.
+    os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
+    if deployment["writable"]:
+        # Prepare infrastructure and register the new revisions before running
+        # migrations. Services and their autoscalers can depend on one another.
         apply_plan(
-            "Production infrastructure",
+            "Prepare production release",
+            "--exclude",
+            SERVICE_TARGET,
+            "--exclude",
+            f"{URN}**aws:appautoscaling/target:Target::{PREFIX}*",
+            "--exclude",
+            f"{URN}**aws:appautoscaling/policy:Policy::{PREFIX}*",
             "--exclude",
             SCHEDULE_TARGET,
-            "--exclude",
-            RELEASE_TASK_DEFINITIONS,
-            "--exclude",
-            RELEASE_SERVICES,
         )
-        assert_current_branch()
-        os.environ["ATN_PROD_IMAGE_DIGEST"] = candidate
+        migrate_database(candidate)
 
-    try:
-        if new_image:
-            apply_plan("Application release", *RELEASE_TARGETS)
-        else:
-            apply_plan("Production infrastructure", "--exclude", SCHEDULE_TARGET)
-        verify_services(candidate, minimums, deployment["writable"])
-        os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
-        check_storage()
-        search_error = verify_public_search() if deployment["servicesEnabled"] else None
-        apply_plan("Production schedules", "--target", SCHEDULE_TARGET)
-        verify_schedules(resources, candidate, deployment["schedulesEnabled"])
+    if deployment["workersEnabled"]:
+        apply_plan("Production Celery workers", "--target", WORKER_TARGET)
+        verify_worker(candidate)
 
-        if new_image or not released:
-            aws(
-                "ssm",
-                "put-parameter",
-                "--name",
-                PARAMETER,
-                "--type",
-                "String",
-                "--value",
-                candidate,
-                "--overwrite",
-            )
-    except (subprocess.CalledProcessError, RuntimeError):
-        if not new_image:
-            raise
-        os.environ["ATN_PROD_IMAGE_DIGEST"] = digest
-        apply_plan(
-            "Restore previous application image", *RELEASE_TARGETS, rollback=True
-        )
-        verify_services(digest, minimums, deployment["writable"])
-        apply_plan(
-            "Restore previous cron revision",
-            "--target",
-            SCHEDULE_TARGET,
-            rollback=True,
-        )
-        verify_schedules(resources, digest, deployment["schedulesEnabled"])
-        # The candidate's SSM write may have succeeded even if the command failed.
+    apply_plan(
+        "Production application and infrastructure", "--exclude", SCHEDULE_TARGET
+    )
+    verify_services(candidate, minimums, deployment["writable"])
+    os.environ.pop("ATN_PROD_SERVICES_BELOW_MINIMUM")
+    check_storage()
+    search_error = verify_public_search() if deployment["servicesEnabled"] else None
+    apply_plan("Production schedules", "--target", SCHEDULE_TARGET)
+    verify_schedules(resources, candidate, deployment["schedulesEnabled"])
+
+    if candidate != released:
         aws(
             "ssm",
             "put-parameter",
@@ -566,10 +571,9 @@ def main():
             "--type",
             "String",
             "--value",
-            digest,
+            candidate,
             "--overwrite",
         )
-        raise
 
     if search_error:
         # Missing a response cannot establish an application regression.

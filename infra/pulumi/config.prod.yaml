@@ -22,6 +22,10 @@ resources:
     storage_path: /addons.mozilla.org
     search_domain: amo-tb
     stats_bucket: versioncheck-athena-results
+    stats_handoff:
+      bucket: thunderbird-stats-768512802988
+      # The legacy consumer finished every date through December 7.
+      first_day: '2026-12-08'
     celery_broker_secret_arn: arn:aws:secretsmanager:us-west-2:768512802988:secret:atn/prod/fargate/celery_broker-DhNuwg
     backend_ingress:
       mysql:
@@ -172,6 +176,9 @@ resources:
   aws:ecs:Service:
     search:
       target_group: atn-prod-search
+      task_definition:
+        cpu: '2048'
+        memory: '4096'
       paths:
         unprefixed:
         - /search/*
@@ -200,6 +207,16 @@ resources:
         - /api/v4dev/addons/search/
         - /api/v4dev/addons/autocomplete/
         - /api/v4dev/addons/recommendations/
+      rule_priorities:
+        # The services hostname allowlist runs at priorities 20 and 21.
+        api-v3: 10
+        api-v4: 11
+        api-v4dev: 12
+        unprefixed: 30
+        thunderbird: 31
+        thunderbird-localized: 32
+        seamonkey: 33
+        seamonkey-localized: 34
       desired_count: 2
   tb:elasticache:ElastiCacheReplicationGroup:
     redis:
@@ -436,14 +453,23 @@ resources:
     update-global-totals:
       schedule_expression: cron(40 0 * * ? *)
       command:
-      - manage
-      - cron
-      - update_global_totals
-      description: Update global statistics totals
+      - /usr/bin/timeout
+      - --verbose
+      - --kill-after=30s
+      - 30m
+      - python3
+      - manage.py
+      - import_addon_stats
+      - --catalog-only
+      description: Record yesterday's point-in-time catalog totals
     update-addon-daily-users:
-      schedule_expression: cron(20 0 * * ? *)
+      schedule_expression: cron(20 * * * ? *)
       command:
-      - manage
-      - cron
-      - update_addon_average_daily_users
-      description: Update addon average daily users
+      - /usr/bin/timeout
+      - --verbose
+      - --kill-after=30s
+      - 2h
+      - python3
+      - manage.py
+      - import_addon_stats
+      description: Import ready stats and refresh addon average daily users

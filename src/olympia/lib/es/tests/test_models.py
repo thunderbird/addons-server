@@ -22,6 +22,18 @@ class TestReindexManager(TestCase):
         assert Reindexing.objects.filter(site='foo').count() == 1
         assert res is None
 
+    def test_tracks_each_alias_until_its_rebuild_finishes(self):
+        stats = Reindexing.objects.flag_reindexing_amo('stats-new', 'stats-old', 'stats')
+        addons = Reindexing.objects.flag_reindexing_amo('addons-new', 'addons-old', 'addons')
+
+        assert Reindexing.objects.get_indices('addons') == ['addons-new', 'addons-old']
+        assert Reindexing.objects.get_indices('stats') == ['stats-new', 'stats-old']
+
+        Reindexing.objects.unflag_reindexing_amo(new_index__in=[addons.new_index])
+
+        assert not Reindexing.objects.is_reindexing_amo(new_index=addons.new_index)
+        assert list(Reindexing.objects.filter(site='amo')) == [stats]
+
     @mock.patch('olympia.lib.es.models.ReindexingManager._flag_reindexing')
     def test_flag_reindexing_amo(self, flag_reindexing_mock):
         Reindexing.objects.flag_reindexing_amo('bar', 'baz', 'quux')
