@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
+from io import StringIO
+import os
+
 from django.conf import settings
 from django.core.management import call_command
 
 import mock
+import pytest
 
 from olympia import amo
+from olympia.amo.tests import addon_factory, TestCase
 from olympia.addons.models import Addon
 from olympia.applications.models import AppVersion
 from olympia.files.models import File, WebextPermission
@@ -71,3 +76,71 @@ class TestWebextExtractPermissions(UploadTest):
         file_ = File.objects.get(id=file_.id)
         assert WebextPermission.objects.get(file=file_)
         assert len(file_.webext_permissions_list) == 8
+
+
+class TestBackfillExperimentFlags(TestCase):
+    def make_file(self, filename, **fields):
+        addon = addon_factory(
+            version_kw={'application': amo.THUNDERBIRD.id},
+            file_kw=dict(fields, filename=filename, is_webextension=True))
+        file_ = addon.current_version.current_file
+        file_.update(hash=file_.generate_hash())
+        return file_
+
+    @mock.patch('olympia.files.management.commands.backfill_experiment_flags.index_addons.delay')
+    def test_unreadable_manifests_do_not_stop_repairs(self, reindex):
+        unsupported = self.make_file('webextension.xpi')
+        path = unsupported.current_file_path
+        unsupported.update(filename='unsupported.txt')
+        os.rename(path, unsupported.current_file_path)
+        corrupt = self.make_file('webextension.xpi')
+        with open(corrupt.current_file_path, 'wb') as archive:
+            archive.write(b'Incomplete archive')
+        corrupt.update(hash=corrupt.generate_hash())
+        experiment = self.make_file('experiment_inside_webextension.xpi')
+        reindex.reset_mock()
+
+        stderr = StringIO()
+        call_command('backfill_experiment_flags', apply=True, stderr=stderr)
+        for file_ in (unsupported, corrupt):
+            assert 'Skipped file {}:'.format(file_.pk) in stderr.getvalue()
+            assert not file_.reload().is_experiment
+        assert experiment.reload().strict_compatibility
+        reindex.assert_called_once_with([experiment.version.addon_id])
+
+    @mock.patch('olympia.files.management.commands.backfill_experiment_flags.index_addons.delay')
+    def test_verified_repairs_and_rerun(self, reindex):
+        theme = self.make_file('theme_experiment_inside_webextension.xpi')
+        # Historical versions can be missing their application compatibility row.
+        theme.version.apps.all().delete()
+        api = self.make_file('experiment_inside_webextension.xpi', is_experiment=True)
+        ordinary = self.make_file('webextension.xpi')
+        mismatch = self.make_file('theme_experiment_inside_webextension.xpi')
+        mismatch.update(hash='sha256:incorrect')
+        reindex.reset_mock()  # Add-on creation also schedules indexing.
+
+        stdout, stderr = StringIO(), StringIO()
+        call_command('backfill_experiment_flags', stdout=stdout, stderr=stderr)
+        assert 'Skipped file {}:'.format(mismatch.pk) in stderr.getvalue()
+        assert 'File {} (add-on {}):'.format(theme.pk, theme.version.addon_id) in stdout.getvalue()
+        assert ('2 experiment files (1 missing is_experiment, 2 missing strict_compatibility), '
+                'updated 0, skipped 1') in stdout.getvalue()
+        assert not theme.reload().is_experiment
+        assert not api.reload().strict_compatibility
+        reindex.assert_not_called()
+
+        reindex.side_effect = RuntimeError('broker unavailable')
+        with pytest.raises(RuntimeError, match='broker unavailable'):
+            call_command('backfill_experiment_flags', apply=True, stderr=stderr)
+        for file_ in (theme, api):
+            file_.reload()
+            assert file_.is_experiment and file_.strict_compatibility
+        for file_ in (ordinary, mismatch):
+            file_.reload()
+            assert not file_.is_experiment and not file_.strict_compatibility
+        reindex.reset_mock()
+        reindex.side_effect = None
+        stdout = StringIO()
+        call_command('backfill_experiment_flags', apply=True, stdout=stdout, stderr=stderr)
+        assert 'updated 0' in stdout.getvalue()
+        reindex.assert_called_once_with(sorted([theme.version.addon_id, api.version.addon_id]))

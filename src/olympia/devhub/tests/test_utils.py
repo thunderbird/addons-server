@@ -199,6 +199,36 @@ class TestAddonsLinterListed(TestAddonsLinterBase):
              'hash_': ''})
 
 
+def test_filter_validation_messages_preserves_other_diagnostics():
+    def message(type_, code):
+        return {'type': type_, 'id': [code]}
+
+    warning = message('warning', 'PRIVILEGED_FEATURES_REQUIRED')
+    notice = message('notice', 'STRICT_MAX_VERSION')
+    error = message('error', 'STRICT_MAX_VERSION')
+    result = {
+        'errors': 2, 'warnings': 1, 'notices': 1, 'success': False,
+        'messages': [message('error', 'MOZILLA_ADDONS_PERMISSION_REQUIRED'),
+                     warning, notice, error],
+    }
+    utils.filter_validation_messages(result)
+    assert result['messages'] == [warning, notice, error]
+    assert (result['errors'], result['warnings'], result['notices']) == (1, 1, 1)
+    utils.filter_validation_messages(result, is_experiment=True)
+    assert result['messages'] == [warning, error]
+    assert result['notices'] == 0
+    assert not result['success']
+
+
+def test_filter_validation_messages_clears_last_error():
+    result = {'errors': 1, 'warnings': 0, 'notices': 0, 'success': False,
+              'messages': [{'type': 'error', 'id': ['PRIVILEGED_FEATURES_REQUIRED']}]}
+    utils.filter_validation_messages(result)
+    assert result['messages'] == []
+    assert result['errors'] == 0
+    assert result['success']
+
+
 class TestLimitAddonsLinterResults(TestCase):
     """Test that higher priority messages are truncated last."""
 

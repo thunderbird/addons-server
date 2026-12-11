@@ -974,6 +974,8 @@ class TestFileUpload(UploadTest):
                             compat_with_app=1)
         validation = upload.processed_validation
 
+        assert validation['errors'] == 100
+        assert not validation['success']
         assert len(validation['messages']) == 11
         assert 'truncated' in validation['messages'][0]['message']
         assert validation['messages'][0]['type'] == 'error'
@@ -1091,6 +1093,16 @@ class TestFileFromUpload(UploadTest):
         file_ = File.from_upload(
             upload, self.version, self.platform, parsed_data={})
         assert file_.filename == 'xxx-0.1.xpi'
+
+    def test_stored_experiment_validation_hides_strict_max_notice(self):
+        file_ = File.from_upload(self.upload('jetpack'), self.version, self.platform,
+                                 parsed_data={'is_experiment': True})
+        report = dict(amo.VALIDATOR_SKELETON_RESULTS, notices=1, messages=[
+            {'id': ['STRICT_MAX_VERSION'], 'type': 'notice', 'message': 'Strict max'}])
+        validation = FileValidation.from_json(file_, report)
+        assert validation.processed_validation['messages'] == []
+        assert validation.processed_validation['notices'] == 0
+        assert json.loads(validation.validation)['notices'] == 1
 
     def test_file_validation(self):
         upload = self.upload('jetpack')

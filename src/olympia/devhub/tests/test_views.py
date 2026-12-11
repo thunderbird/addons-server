@@ -1063,18 +1063,19 @@ class TestUploadDetail(BaseUploadTest):
             (u'Sorry, we couldn&#39;t load your WebExtension.', True)
         ]
 
-    @mock.patch('olympia.devhub.tasks.run_addons_linter')
-    def test_experiment_xpi_allowed(self, mock_validator):
-        user = UserProfile.objects.get(email='regular@mozilla.com')
-        self.grant_permission(user, 'Experiments:submit')
-        mock_validator.return_value = json.dumps(self.validation_ok())
+    def test_experiment_xpi_passes_linter(self):
         self.upload_file(
             '../../../files/fixtures/files/experiment_inside_webextension.xpi')
         upload = FileUpload.objects.get()
-        response = self.client.get(reverse('devhub.upload_detail',
-                                           args=[upload.uuid.hex, 'json']))
-        data = json.loads(force_text(response.content))
-        assert data['validation']['messages'] == []
+        result = upload.load_validation()
+        assert upload.valid, result['messages']
+        assert result['success']
+        assert result['errors'] == 0
+        assert ['STRICT_MAX_VERSION'] not in [m['id'] for m in result['messages']]
+        response = self.client.get(reverse(
+            'devhub.upload_detail', args=[upload.uuid.hex, 'json']))
+        assert response.status_code == 200
+        assert json.loads(response.content)['validation']['errors'] == 0
 
     # FIXME: Should this test just be removed?
     @mock.patch('olympia.devhub.tasks.run_addons_linter')
@@ -1112,6 +1113,8 @@ class TestUploadDetail(BaseUploadTest):
         response = self.client.get(reverse('devhub.upload_detail',
                                            args=[upload.uuid.hex, 'json']))
         data = json.loads(force_text(response.content))
+        assert data['validation']['errors'] == 1
+        assert not data['validation']['success']
         assert data['validation']['messages'] == [
             {u'tier': 1,
              u'message': u'You cannot submit an add-on with a guid ending '

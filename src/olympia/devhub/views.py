@@ -662,6 +662,7 @@ def json_upload_detail(request, upload, addon_slug=None):
                 if result['validation']['ending_tier'] < 1:
                     result['validation']['ending_tier'] = 1
                 result['validation']['errors'] += 1
+            result['validation']['success'] = False
             return json_view.error(result)
         else:
             result['addon_type'] = pkg.get('type', '')
@@ -1109,14 +1110,12 @@ def check_validation_override(request, form, addon, version):
         helper.actions['super']['method']()
 
 
-def auto_sign_file(file_):
+def auto_sign_file(file_, theme_experiment_only=False):
     """If the file should be automatically reviewed and signed, do it."""
     addon = file_.version.addon
 
-    if file_.is_experiment:  # See bug 1220097.
-        ActivityLog.create(amo.LOG.EXPERIMENT_SIGNED, file_)
-        sign_file(file_)
-    elif file_.version.channel == amo.RELEASE_CHANNEL_UNLISTED:
+    if (file_.version.channel == amo.RELEASE_CHANNEL_UNLISTED and
+            (not file_.is_experiment or theme_experiment_only)):
         # Sign automatically without manual review.
         helper = ReviewHelper(request=None, addon=addon,
                               version=file_.version)
@@ -1125,6 +1124,9 @@ def auto_sign_file(file_):
                          'comments': 'automatic validation'})
         helper.handler.process_public()
         ActivityLog.create(amo.LOG.UNLISTED_SIGNED, file_)
+    elif file_.is_experiment:  # See bug 1220097.
+        ActivityLog.create(amo.LOG.EXPERIMENT_SIGNED, file_)
+        sign_file(file_)
 
 
 def auto_sign_version(version, **kwargs):
@@ -1318,7 +1320,8 @@ def _submit_upload(request, addon, channel, next_view, wizard=False):
                 channel == amo.RELEASE_CHANNEL_LISTED):
             addon.update(status=amo.STATUS_NOMINATED)
         # auto-sign versions (the method checks eligibility)
-        auto_sign_version(version)
+        auto_sign_version(version, theme_experiment_only=data['parsed_data'].get(
+            'theme_experiment_only', False))
         add_dynamic_theme_tag(version)
         return redirect(next_view, *url_args)
     is_admin = acl.action_allowed(request,
