@@ -919,6 +919,34 @@ class TestVersionEditCompat(TestVersionEditBase):
         assert list(ActivityLog.objects.all().values_list('action')) == (
             [(amo.LOG.MAX_APPVERSION_UPDATED.id,)])
 
+    def test_update_appversion_with_existing_source_archive(self):
+        source = 'version_source/6/16/2509716/addon-src.tar_ABC1234.gz'
+        self.version.update(source=source)
+        data = self.get_form()
+        data['max'] = self.v5.id
+
+        response = self.client.post(
+            self.url, self.formset(data, initial_count=1))
+
+        assert response.status_code == 302
+        version = self.get_version()
+        assert version.apps.get().max.version == '5.0'
+        assert version.source.name == source
+
+    def test_reject_invalid_replacement_of_existing_source_archive(self):
+        source = 'version_source/6/16/2509716/addon-src.tar_ABC1234.gz'
+        self.version.update(source=source)
+        with temp.NamedTemporaryFile(suffix='.exe') as replacement:
+            replacement.write(b'invalid archive')
+            replacement.seek(0)
+            data = self.formset(
+                self.get_form(), initial_count=1, source=replacement)
+            response = self.client.post(self.url, data)
+
+        assert response.status_code == 200
+        assert b'Unsupported file type' in response.content
+        assert self.get_version().source.name == source
+
     def test_ajax_update_appversion(self):
         url = reverse('devhub.ajax.compat.update',
                       args=['a3615', self.version.id])
