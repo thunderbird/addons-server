@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 import os
+import re
 import tempfile
 
 from django.conf import settings
+from django.core.exceptions import SuspiciousFileOperation
+from django.core.files.base import ContentFile
 from django.core.validators import ValidationError
 
 import mock
@@ -149,6 +152,38 @@ class TestLocalFileStorage(TestCase):
             fd.write(u'Ivan Krsti\u0107.txt'.encode('utf8'))
         with self.stor.open(fn, 'rb') as fd:
             assert fd.read().decode('utf8') == u'Ivan Krsti\u0107.txt'
+
+    def test_tar_archive_collision_preserves_extension(self):
+        with self.settings(MEDIA_ROOT=self.tmp):
+            for extension in ('.tar.gz', '.tar.bz2'):
+                name = 'sources/addon' + extension
+                saved = self.stor.save(name, ContentFile(b'first'))
+                assert saved == name
+                replacement = self.stor.save(name, ContentFile(b'second'))
+                assert re.fullmatch(
+                    r'sources/addon_[a-zA-Z0-9]{7}' + re.escape(extension),
+                    replacement)
+                with self.stor.open(saved, 'rb') as source:
+                    assert source.read() == b'first'
+                with self.stor.open(replacement, 'rb') as source:
+                    assert source.read() == b'second'
+
+    def test_tar_archive_max_length_preserves_extension(self):
+        max_length = len('sources/very-_ABC1234.tar.gz')
+        with self.settings(MEDIA_ROOT=self.tmp):
+            name = 'sources/very-long-addon-name.tar.gz'
+            available_name = self.stor.get_available_name(
+                name, max_length=max_length)
+            assert re.fullmatch(
+                r'sources/very-_[a-zA-Z0-9]{7}\.tar\.gz', available_name)
+            with pytest.raises(SuspiciousFileOperation):
+                self.stor.get_available_name(name, max_length=10)
+
+    def test_tar_archive_availability_rejects_parent_paths(self):
+        for name in ('../addon.tar.gz', 'sources/../addon.tar.gz',
+                     r'sources\..\addon.tar.bz2'):
+            with pytest.raises(SuspiciousFileOperation):
+                self.stor.get_available_name(name)
 
     def test_make_file_dirs(self):
         dp = os.path.join(self.tmp, 'path', 'to')

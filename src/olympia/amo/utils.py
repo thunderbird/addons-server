@@ -16,7 +16,7 @@ import string
 import subprocess
 import time
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePath
 from urllib.parse import quote
 
 from six.moves.urllib_parse import parse_qsl, ParseResult, unquote_to_bytes
@@ -25,8 +25,10 @@ import django.core.mail
 
 from django.conf import settings
 from django.core.cache import cache
+from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.storage import (
     FileSystemStorage, default_storage as storage)
+from django.core.files.utils import validate_file_name
 from django.core.paginator import (
     EmptyPage, InvalidPage, Paginator as DjangoPaginator)
 from django.core.validators import ValidationError, validate_slug
@@ -35,6 +37,7 @@ from django.http import (
     FileResponse, Http404, HttpResponse, StreamingHttpResponse)
 from django.template import engines, loader
 from django.utils import translation
+from django.utils.crypto import get_random_string
 from django.utils.encoding import force_bytes, force_text
 from django.utils.http import _urlparse as django_urlparse, quote_etag
 
@@ -868,6 +871,35 @@ class LocalFileStorage(FileSystemStorage):
 
     def __init__(self, base_url=None):
         super(LocalFileStorage, self).__init__(base_url=base_url)
+
+    def get_available_name(self, name, max_length=None):
+        name = str(name).replace('\\', '/')
+        for extension in ('.tar.gz', '.tar.bz2'):
+            if name.endswith(extension):
+                break
+        else:
+            return super(LocalFileStorage, self).get_available_name(
+                name, max_length=max_length)
+
+        # Retain Django 1.11's path checks and keep the full tar extension.
+        directory, filename = os.path.split(name)
+        if '..' in PurePath(directory).parts:
+            raise SuspiciousFileOperation(
+                'Detected path traversal attempt in %r' % directory)
+        validate_file_name(filename)
+
+        stem = filename[:-len(extension)]
+        while self.exists(name) or (max_length and len(name) > max_length):
+            suffix = '_%s%s' % (get_random_string(7), extension)
+            name = os.path.join(directory, stem + suffix)
+            if max_length and len(name) > max_length:
+                stem = stem[:max_length - len(name)]
+                if not stem:
+                    raise SuspiciousFileOperation(
+                        'Storage cannot find an available filename for %r. '
+                        'Increase the file field max_length.' % name)
+                name = os.path.join(directory, stem + suffix)
+        return name
 
     def delete(self, name):
         """Delete a file or empty directory path.

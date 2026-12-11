@@ -7,6 +7,7 @@ from django import forms
 from django.conf import settings
 from django.core.validators import MinLengthValidator
 from django.db.models import Q
+from django.db.models.fields.files import FieldFile
 from django.forms.models import BaseModelFormSet, modelformset_factory
 from django.forms.widgets import RadioSelect
 from django.utils.safestring import mark_safe
@@ -363,6 +364,13 @@ class VersionForm(WithSourceMixin, forms.ModelForm):
                                .latest('pk')).details['comments']
             except (ActivityLog.DoesNotExist, KeyError):
                 self.pending_info_request_comment = ''
+
+    def clean_source(self):
+        source = self.cleaned_data.get('source')
+        # FileField returns the stored file when no replacement is uploaded.
+        if isinstance(source, FieldFile):
+            return source
+        return super(VersionForm, self).clean_source()
 
     def save(self, *args, **kwargs):
         super(VersionForm, self).save(*args, **kwargs)
