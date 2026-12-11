@@ -34,8 +34,9 @@ from olympia.amo.urlresolvers import reverse
 from olympia.constants.categories import CATEGORIES_BY_ID
 from olympia.constants.licenses import LICENSES_BY_BUILTIN
 from olympia.devhub import views
+from olympia.files.models import FileUpload
 from olympia.files.tests.test_models import UploadTest
-from olympia.files.utils import parse_addon
+from olympia.files.utils import make_xpi, parse_addon
 from olympia.lib.akismet.models import AkismetReport
 from olympia.lib.git import AddonGitRepository
 from olympia.users.models import UserProfile
@@ -450,7 +451,7 @@ class TestAddonSubmitUpload(UploadTest, TestCase):
         all_ = sorted([f.filename for f in latest_version.all_files])
         assert all_ == [u'beastify-1.0-tb.xpi']
         mock_auto_sign_file.assert_has_calls([
-            mock.call(f)
+            mock.call(f, theme_experiment_only=False)
             for f in latest_version.all_files])
 
     def test_static_theme_submit_listed(self):
@@ -477,7 +478,7 @@ class TestAddonSubmitUpload(UploadTest, TestCase):
         path = os.path.join(
             settings.ROOT, 'src/olympia/devhub/tests/addons/static_theme.zip')
         self.upload = self.get_upload(abspath=path)
-        with mock.patch('olympia.devhub.views.auto_sign_file', lambda x: None):
+        with mock.patch('olympia.devhub.views.auto_sign_file'):
             response = self.post(listed=False)
         addon = Addon.unfiltered.get()
         latest_version = addon.find_latest_version(
@@ -538,7 +539,7 @@ class TestAddonSubmitUpload(UploadTest, TestCase):
         path = os.path.join(
             settings.ROOT, 'src/olympia/devhub/tests/addons/static_theme.zip')
         self.upload = self.get_upload(abspath=path)
-        with mock.patch('olympia.devhub.views.auto_sign_file', lambda x: None):
+        with mock.patch('olympia.devhub.views.auto_sign_file'):
             response = self.post(url=url, listed=False)
         addon = Addon.unfiltered.get()
         latest_version = addon.find_latest_version(
@@ -575,7 +576,7 @@ class TestAddonSubmitUpload(UploadTest, TestCase):
             settings.ROOT,
             'src/olympia/devhub/tests/addons/valid_webextension.xpi')
         self.upload = self.get_upload(abspath=path)
-        with mock.patch('olympia.devhub.views.auto_sign_file', lambda x: None):
+        with mock.patch('olympia.devhub.views.auto_sign_file'):
             response = self.post(listed=False)
         addon = Addon.objects.get()
         self.assert3xx(
@@ -1843,6 +1844,27 @@ class VersionSubmitUploadMixin(object):
         assert response.status_code == expected_status
         return response
 
+    def submit_experiment(self, static_theme=False, theme_experiment=True, experiment_apis=None):
+        create_default_webext_appversion()
+        manifest = {
+            'manifest_version': 2, 'name': 'Experiment', 'version': '123.0',
+            'browser_specific_settings': {'gecko': {
+                'id': self.addon.guid, 'strict_max_version': '60.*'}},
+        }
+        if theme_experiment:
+            manifest['theme_experiment'] = {'stylesheet': 'theme.css'}
+        if static_theme:
+            self.addon.update(type=amo.ADDON_STATICTHEME)
+            manifest['theme'] = {'colors': {'frame': '#ffffff'}}
+        if experiment_apis is not None:
+            manifest['experiment_apis'] = experiment_apis
+        xpi = make_xpi({'manifest.json': json.dumps(manifest),
+                        'theme.css': '', 'schema.json': '[]'}).getvalue()
+        self.upload = FileUpload.from_post(
+            [xpi], 'experiment.xpi', len(xpi), validation=self.upload.validation)
+        self.post()
+        return self.addon.find_latest_version(channel=self.channel).current_file
+
     def get_next_url(self, version):
         return reverse('devhub.submit.version.source', args=[
             self.addon.slug, version.pk])
@@ -2077,6 +2099,11 @@ class VersionSubmitUploadMixin(object):
 class TestVersionSubmitUploadListed(VersionSubmitUploadMixin, UploadTest):
     channel = amo.RELEASE_CHANNEL_LISTED
 
+    def test_theme_experiment_awaits_listed_review(self):
+        file_ = self.submit_experiment(static_theme=True)
+        assert file_.is_experiment
+        assert file_.status == amo.STATUS_AWAITING_REVIEW
+
     def test_success(self):
         response = self.post()
         version = self.addon.find_latest_version(
@@ -2174,6 +2201,34 @@ class TestVersionSubmitUploadUnlisted(VersionSubmitUploadMixin, UploadTest):
         patch = mock.patch('olympia.reviewers.utils.sign_file')
         self.sign_file_mock = patch.start()
         self.addCleanup(patch.stop)
+
+    def test_static_theme_experiment_auto_approved(self):
+        file_ = self.submit_experiment(static_theme=True)
+        assert file_.is_experiment
+        assert file_.status == amo.STATUS_PUBLIC
+        self.sign_file_mock.assert_called_once_with(file_)
+
+    def test_dynamic_theme_experiment_auto_approved(self):
+        file_ = self.submit_experiment()
+        assert file_.is_experiment
+        assert file_.status == amo.STATUS_PUBLIC
+
+    def test_theme_with_experiment_apis_still_awaits_review(self):
+        file_ = self.submit_experiment(experiment_apis={'example': {'schema': 'schema.json'}})
+        assert file_.is_experiment
+        assert file_.status == amo.STATUS_AWAITING_REVIEW
+        log = ActivityLog.objects.get(action=amo.LOG.EXPERIMENT_SIGNED.id)
+        assert log.arguments == [file_]
+        assert not ActivityLog.objects.filter(action=amo.LOG.UNLISTED_SIGNED.id).exists()
+
+    def test_api_experiment_awaits_review(self):
+        file_ = self.submit_experiment(
+            theme_experiment=False, experiment_apis={'example': {'schema': 'schema.json'}})
+        assert file_.is_experiment
+        assert file_.status == amo.STATUS_AWAITING_REVIEW
+
+    def test_theme_with_empty_experiment_apis_awaits_review(self):
+        assert self.submit_experiment(experiment_apis={}).status == amo.STATUS_AWAITING_REVIEW
 
     def test_success(self):
         """Sign automatically."""

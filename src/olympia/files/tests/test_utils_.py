@@ -82,20 +82,19 @@ class TestExtractor(TestCase):
         assert not rdf_extractor.called
         assert manifest_json_extractor.called
 
-    @mock.patch('olympia.files.utils.os.path.getsize')
-    def test_static_theme_max_size(self, getsize_mock):
-        getsize_mock.return_value = settings.MAX_STATICTHEME_SIZE
+    def test_static_theme_max_size(self):
+        archive = mock.Mock(size=settings.MAX_STATICTHEME_SIZE)
         data = {"theme": {}, "browser_specific_settings": {"gecko": {"id": "@id"}}}
         manifest = utils.ManifestJSONExtractor(
             '/fake_path', json.dumps(data)).parse()
 
         # Calling to check it doesn't raise.
-        assert utils.check_xpi_info(manifest, xpi_file=mock.Mock())
+        assert utils.check_xpi_info(manifest, xpi_file=archive)
 
         # Increase the size though and it should raise an error.
-        getsize_mock.return_value = settings.MAX_STATICTHEME_SIZE + 1
+        archive.size = settings.MAX_STATICTHEME_SIZE + 1
         with pytest.raises(forms.ValidationError) as exc:
-            utils.check_xpi_info(manifest, xpi_file=mock.Mock())
+            utils.check_xpi_info(manifest, xpi_file=archive)
 
         assert (
             exc.value.message ==
@@ -104,7 +103,7 @@ class TestExtractor(TestCase):
         # dpuble check only static themes are limited
         manifest = utils.ManifestJSONExtractor(
             '/fake_path', json.dumps({'browser_specific_settings': {'gecko': {'id': '@id'}}})).parse()
-        assert utils.check_xpi_info(manifest, xpi_file=mock.Mock())
+        assert utils.check_xpi_info(manifest, xpi_file=archive)
 
 
 class TestRDFExtractor(TestCase):

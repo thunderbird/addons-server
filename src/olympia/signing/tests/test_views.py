@@ -5,6 +5,8 @@ import os
 import pytest
 from datetime import datetime, timedelta
 
+from tempfile import NamedTemporaryFile
+
 from django.conf import settings
 from django.forms import ValidationError
 from django.test.utils import override_settings
@@ -20,10 +22,12 @@ from olympia.access.models import Group, GroupUser
 from olympia.addons.models import Addon, AddonUser
 from olympia.amo.templatetags.jinja_helpers import absolutify
 from olympia.amo.tests import (
-    addon_factory, reverse_ns, TestCase, developer_factory)
+    addon_factory, reverse_ns, TestCase, developer_factory, user_factory)
 from olympia.api.tests.utils import APIKeyAuthTestMixin
 from olympia.applications.models import AppVersion
+from olympia.devhub.views import auto_sign_version
 from olympia.files.models import File, FileUpload
+from olympia.files.utils import make_xpi
 from olympia.lib.akismet.models import AkismetReport
 from olympia.signing.views import VersionView
 from olympia.users.models import UserProfile
@@ -108,6 +112,31 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
         response = self.client.put(self.url(self.guid, '12.5'))
         assert response.status_code == 401
 
+    def test_unlisted_theme_experiment_uses_theme_approval(self):
+        user_factory(id=settings.TASK_USER_ID)
+        self.auto_sign_version.side_effect = auto_sign_version
+        guid = 'theme-experiment@example.org'
+        manifest = {
+            'manifest_version': 2, 'name': 'Experiment theme', 'version': '1.0',
+            'browser_specific_settings': {'gecko': {
+                'id': guid, 'strict_min_version': '60.0', 'strict_max_version': '60.*'}},
+            'theme': {'colors': {'frame': '#ffffff', 'tab_background_text': '#000000'}},
+            'theme_experiment': {'stylesheet': 'theme.css'},
+        }
+        with NamedTemporaryFile(suffix='.xpi') as archive:
+            archive.write(make_xpi({'manifest.json': json.dumps(manifest),
+                                    'theme.css': ''}).getvalue())
+            archive.flush()
+            response = self.request('PUT', addon=guid, version='1.0',
+                                    filename=archive.name, channel='unlisted')
+        assert response.status_code == 201, response.data
+        version = Version.unfiltered.get(addon__guid=guid, version='1.0')
+        assert version.current_file.is_experiment
+        assert version.current_file.status == amo.STATUS_PUBLIC
+        self.auto_sign_version.assert_called_once_with(version, theme_experiment_only=True)
+        validation = FileUpload.objects.get(addon__guid=guid).load_validation()
+        assert ['STRICT_MAX_VERSION'] not in [msg['id'] for msg in validation['messages']]
+
     @pytest.mark.xfail(reason="amo-validator giving `Unexpected error during validation: JSONDecodeError: Expecting value: line 1 column 1 (char 0)`")
     def test_addon_does_not_exist(self):
         guid = '@create-version'
@@ -124,7 +153,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
             channel=amo.RELEASE_CHANNEL_UNLISTED)
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
-        self.auto_sign_version.assert_called_with(latest_version)
+        self.auto_sign_version.assert_called_with(latest_version, theme_experiment_only=False)
         assert not addon.tags.filter(tag_text='dynamic theme').exists()
 
     @pytest.mark.xfail(reason="ATN requires extensions to include a GUID, making this test incompatible.")
@@ -199,7 +228,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
         assert version.statuses[0][1] == amo.STATUS_AWAITING_REVIEW
         assert version.addon.status == amo.STATUS_PUBLIC
         assert version.channel == amo.RELEASE_CHANNEL_LISTED
-        self.auto_sign_version.assert_called_with(version)
+        self.auto_sign_version.assert_called_with(version, theme_experiment_only=False)
         assert not version.all_files[0].is_mozilla_signed_extension
         assert not version.addon.tags.filter(tag_text='dynamic theme').exists()
 
@@ -252,7 +281,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
             channel=amo.RELEASE_CHANNEL_UNLISTED)
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
-        self.auto_sign_version.assert_called_with(latest_version)
+        self.auto_sign_version.assert_called_with(latest_version, theme_experiment_only=False)
 
     @pytest.mark.xfail(reason="amo-validator giving `Unexpected error during validation: JSONDecodeError: Expecting value: line 1 column 1 (char 0)`")
     def test_version_added_is_experiment_reject_no_perm(self):
@@ -287,7 +316,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
             channel=amo.RELEASE_CHANNEL_UNLISTED)
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
-        self.auto_sign_version.assert_called_with(latest_version)
+        self.auto_sign_version.assert_called_with(latest_version, theme_experiment_only=False)
         assert latest_version.all_files[0].is_mozilla_signed_extension
 
     def test_mozilla_signed_not_allowed_not_mozilla(self):
@@ -323,7 +352,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
             channel=amo.RELEASE_CHANNEL_UNLISTED)
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
-        self.auto_sign_version.assert_called_with(latest_version)
+        self.auto_sign_version.assert_called_with(latest_version, theme_experiment_only=False)
 
     def test_system_addon_not_allowed_not_mozilla(self):
         guid = 'systemaddon@mozilla.com'
@@ -361,7 +390,7 @@ class TestUploadVersion(BaseUploadVersionTestMixin, TestCase):
         assert addon.versions.count() == 2
         latest_version = addon.find_latest_version(
             channel=amo.RELEASE_CHANNEL_UNLISTED)
-        self.auto_sign_version.assert_called_with(latest_version)
+        self.auto_sign_version.assert_called_with(latest_version, theme_experiment_only=False)
 
     def test_invalid_version_response_code(self):
         # This raises an error in parse_addon which is not covered by
@@ -579,7 +608,7 @@ class TestUploadVersionWebextension(BaseUploadVersionTestMixin, TestCase):
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
         self.auto_sign_version.assert_called_with(
-            latest_version)
+            latest_version, theme_experiment_only=False)
 
     @pytest.mark.xfail(reason="ATN requires extensions to include a GUID, making this test incompatible.")
     def test_addon_does_not_exist_webextension_with_guid_in_url(self):
@@ -608,7 +637,7 @@ class TestUploadVersionWebextension(BaseUploadVersionTestMixin, TestCase):
         assert latest_version
         assert latest_version.channel == amo.RELEASE_CHANNEL_UNLISTED
         self.auto_sign_version.assert_called_with(
-            latest_version)
+            latest_version, theme_experiment_only=False)
 
     @pytest.mark.xfail(reason="ATN requires extensions to include a GUID, making this test incompatible.")
     def test_addon_does_not_exist_webextension_with_invalid_guid_in_url(self):

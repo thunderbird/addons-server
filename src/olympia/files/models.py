@@ -686,7 +686,8 @@ class FileValidation(ModelBase):
         return process_validation(
             json.loads(self.validation),
             file_hash=self.file.original_hash,
-            channel=self.file.version.channel)
+            channel=self.file.version.channel,
+            is_experiment=self.file.is_experiment)
 
 
 class WebextPermission(ModelBase):

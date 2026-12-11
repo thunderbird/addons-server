@@ -36,7 +36,7 @@ from olympia.amo.utils import (
     image_size, pngcrush_image, resize_image, send_html_mail_jinja, send_mail,
     utc_millesecs_from_epoch)
 from olympia.api.models import SYMMETRIC_JWT_TYPE, APIKey
-from olympia.devhub.utils import remove_privileged_errors
+from olympia.devhub.utils import filter_validation_messages
 from olympia.files.models import File, FileUpload, FileValidation
 from olympia.files.utils import parse_addon, SafeZip, UnsupportedFileType
 from olympia.versions.models import Version
@@ -144,7 +144,8 @@ def create_version_for_upload(addon, upload, channel):
         if (addon.status == amo.STATUS_NULL and
                 channel == amo.RELEASE_CHANNEL_LISTED):
             addon.update(status=amo.STATUS_NOMINATED)
-        auto_sign_version(version)
+        auto_sign_version(version, theme_experiment_only=parsed_data.get(
+            'theme_experiment_only', False))
         add_dynamic_theme_tag(version)
 
 
@@ -459,8 +460,7 @@ def run_addons_linter(path, channel, is_experiment=False):
 
     fixed_data = fix_addons_linter_output(parsed_data, channel)
 
-    # Remove any privileged errors
-    result = json.dumps(remove_privileged_errors(fixed_data))
+    result = json.dumps(filter_validation_messages(fixed_data, is_experiment))
     track_validation_stats(result)
 
     return result

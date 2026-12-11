@@ -29,14 +29,13 @@ log = olympia.core.logger.getLogger('z.devhub')
 
 
 def process_validation(validation, is_compatibility=False, file_hash=None,
-                       channel=amo.RELEASE_CHANNEL_LISTED):
+                       channel=amo.RELEASE_CHANNEL_LISTED, is_experiment=False):
     """Process validation results into the format expected by the web
     frontend, including transforming certain fields into HTML,  mangling
     compatibility messages, and limiting the number of messages displayed."""
     validation = fix_addons_linter_output(validation, channel=channel)
 
-    # Secondly remove any privileged errors
-    validation = remove_privileged_errors(validation)
+    validation = filter_validation_messages(validation, is_experiment)
 
     if is_compatibility:
         mangle_compatibility_messages(validation)
@@ -56,33 +55,24 @@ def process_validation(validation, is_compatibility=False, file_hash=None,
     return validation
 
 
-def remove_privileged_errors(validation):
-    """
-    New version of addons-linter includes some additional errors that we can't easily get around without pulling the code down,
-    which will happen eventually. But for now just pop them off the errors
-    """
-    # No errors to pop!
-    if validation['errors'] == 0:
-        return validation
-
-    to_remove = []
-
-    for index, error in enumerate(validation['messages']):
-        if len(error['id']) > 0 and error['id'][0] in ['PRIVILEGED_FEATURES_REQUIRED', 'MOZILLA_ADDONS_PERMISSION_REQUIRED']:
-            # Prepend to the list, this will ensure our positional pops work correctly
-            to_remove.insert(0, index)
-
-    # If there's nothing to remove, then don't even bother
-    if len(to_remove) == 0:
-        return validation
-
-    # Iterate and remove the specific items, we're iterating in reverse order here.
-    for index in to_remove:
-        validation['messages'].pop(index)
-
-    validation['errors'] -= len(to_remove)
-
+def filter_validation_messages(validation, is_experiment=False):
+    """Remove linter diagnostics that do not apply on Thunderbird Add-ons."""
+    messages = []
+    for message in validation['messages']:
+        ids = message.get('id') or []
+        code = ids[0] if ids else None
+        if message.get('type') == 'error' and code in (
+                'PRIVILEGED_FEATURES_REQUIRED', 'MOZILLA_ADDONS_PERMISSION_REQUIRED'):
+            validation['errors'] -= 1
+        elif (is_experiment and message.get('type') == 'notice' and
+              code == 'STRICT_MAX_VERSION'):
+            validation['notices'] -= 1
+        else:
+            messages.append(message)
+    validation['messages'] = messages
+    validation['success'] = validation['errors'] == 0
     return validation
+
 
 def mangle_compatibility_messages(validation):
     """Mangle compatibility messages so that the message type matches the
@@ -91,6 +81,7 @@ def mangle_compatibility_messages(validation):
     compat = validation['compatibility_summary']
     for k in ('errors', 'warnings', 'notices'):
         validation[k] = compat[k]
+    validation['success'] = validation['errors'] == 0
 
     for msg in validation['messages']:
         if msg['compatibility_type']:
