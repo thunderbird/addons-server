@@ -1344,6 +1344,31 @@ def main():
         ]
         search_task = web["task_definition"]
         if prod:
+            for group, priority in search_config["reviewer_block_priorities"].items():
+                aws.lb.ListenerRule(
+                    f"{search_name}-reviewers-block-{group}",
+                    listener_arn=web_listener.arn,
+                    priority=priority,
+                    conditions=[
+                        {
+                            "host_header": {
+                                "values": ["reviewers.addons.thunderbird.net"]
+                            }
+                        },
+                        {"path_pattern": {"values": search_config["paths"][group]}},
+                    ],
+                    actions=[
+                        {
+                            "type": "fixed-response",
+                            "fixed_response": {
+                                "content_type": "text/plain",
+                                "message_body": "Not found",
+                                "status_code": "404",
+                            },
+                        }
+                    ],
+                    tags=search_tags,
+                )
             task_args = {
                 **web["task_definition_args"],
                 **search_config["task_definition"],
