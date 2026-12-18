@@ -49,8 +49,11 @@ def monitor(request):
 def robots(request):
     """Generate a robots.txt"""
     hostname, _ = split_domain_port(request.get_host())
-    _service = hostname == settings.SERVICES_DOMAIN
-    if _service or not settings.ENGAGE_ROBOTS:
+    restricted_hosts = (
+        settings.SERVICES_DOMAIN,
+        'reviewers.%s' % settings.DOMAIN,
+    )
+    if hostname in restricted_hosts or not settings.ENGAGE_ROBOTS:
         template = "User-agent: *\nDisallow: /"
     else:
         ctx = {

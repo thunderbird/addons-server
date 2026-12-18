@@ -409,6 +409,26 @@ class TestRobots(TestCase):
         )
         assert response.content.decode('utf-8') == 'User-agent: *\nDisallow: /'
 
+    @override_settings(
+        ENGAGE_ROBOTS=True,
+        DOMAIN='addons.thunderbird.net',
+        ALLOWED_HOSTS=[
+            'addons.thunderbird.net', 'reviewers.addons.thunderbird.net',
+        ],
+    )
+    def test_disallow_crawling_on_reviewers_host(self):
+        response = self.client.get(
+            '/robots.txt', HTTP_HOST='reviewers.addons.thunderbird.net:443',
+        )
+        assert response.status_code == 200
+        assert response.content == b'User-agent: *\nDisallow: /'
+
+        response = self.client.get(
+            '/robots.txt', HTTP_HOST='addons.thunderbird.net',
+        )
+        assert response.status_code == 200
+        assert b'Allow: /\n' in response.content
+
     @override_settings(ENGAGE_ROBOTS=True)
     def test_disable_collections(self):
         """Make sure /en-US/firefox/collections/ gets disabled"""
