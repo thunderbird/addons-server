@@ -28,7 +28,6 @@ docs/_gh-pages
 docs/api/_build
 docs/_build
 local_settings.py
-/sentry_dsn.txt
 logs/*
 MANIFEST
 node_modules

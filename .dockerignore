@@ -1,5 +1,4 @@
 .git
-sentry_dsn.txt
 .cache
 .tox
 node_modules/
