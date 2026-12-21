@@ -3,6 +3,7 @@
 import logging
 from urllib.parse import urlsplit
 
+from olympia.lib.sentry import init_sentry
 from olympia.lib.settings_base import *  # noqa: F403
 from olympia.lib.settings_secrets import get_secret
 
@@ -181,3 +182,9 @@ CELERY_BROKER_USE_SSL = {
 CELERY_RESULT_BACKEND = env('CELERY_RESULT_BACKEND')  # noqa: F405
 CELERY_BROKER_CONNECTION_TIMEOUT = 0.5
 LOG_LEVEL = logging.INFO
+
+# Use the SDK instead of Raven in production, including in Celery workers.
+INSTALLED_APPS = tuple(app for app in INSTALLED_APPS  # noqa: F405
+                       if app != 'raven.contrib.django')
+init_sentry(f'{FARGATE_SECRETS}/sentry_dsn', RAVEN_CONFIG['release'])  # noqa: F405
+RAVEN_CONFIG = {}
