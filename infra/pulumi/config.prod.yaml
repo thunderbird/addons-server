@@ -217,6 +217,13 @@ resources:
         thunderbird-localized: 32
         seamonkey: 33
         seamonkey-localized: 34
+      reviewer_block_priorities:
+        # Block the same HTML paths on the reviewer host before forwarding.
+        unprefixed: 25
+        thunderbird: 26
+        thunderbird-localized: 27
+        seamonkey: 28
+        seamonkey-localized: 29
       desired_count: 2
   tb:elasticache:ElastiCacheReplicationGroup:
     redis:
