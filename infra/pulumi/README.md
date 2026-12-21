@@ -364,10 +364,25 @@ user. Django reads these values from AWS Secrets Manager:
 | --- | --- | --- |
 | `atn/prod/fargate/mysql_ro` | JSON with `host`, `port`, `username`, and `password` | Services are enabled |
 | `atn/prod/fargate/api_key_secret` | Contents of the existing production `api_key_secret.key` | Services are enabled |
+| `atn/prod/fargate/sentry_dsn` | Plain-text DSN for the ATN Sentry project | Optional, enables production error reporting and homepage traces |
 | `atn/prod/fargate/mysql` | JSON with `host`, `port`, `username`, and `password` | Writes are enabled |
 
 The deploy job checks that the required secrets have an active version.
 Read-only mode uses the reader for both Django aliases and mounts EFS read-only.
+
+To enable Sentry, create the secret in `us-west-2` and apply the updated
+`prod-deploy-role.yaml` runtime permissions boundary as described above before
+deploying the task role and application. The deploy job skips this optional
+secret. If the DSN is missing, unreadable or invalid, startup logs a warning
+and continues without Sentry. Restart tasks after changing the secret.
+
+The SDK captures unhandled Django and Celery exceptions. It samples 10% of
+GET requests to `/<locale>/thunderbird/` for middleware, view, SQL and cache
+timings. Other requests and Celery tasks have a zero trace sample rate.
+After rollout, check the ATN project for new production homepage traces
+with `view.render`, `db` and `cache.get` spans. Compare web and search CPU
+and latency with pre-deploy levels. Removing the DSN and restarting tasks
+disables the SDK.
 
 The web ALB accepts public HTTP and HTTPS. The main website uses the Cloudflare
 proxy, and `reviewers.addons.thunderbird.net` connects directly through its

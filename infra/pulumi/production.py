@@ -35,7 +35,7 @@ def secret_resources(project, writable):
         ),
         *(
             f"{SECRET_PREFIX}/{name}"
-            for name in ("api_key_secret", "celery_broker", "mysql_ro")
+            for name in ("api_key_secret", "celery_broker", "mysql_ro", "sentry_dsn")
         ),
     ]
     if writable:
