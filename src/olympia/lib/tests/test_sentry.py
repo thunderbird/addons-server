@@ -1,6 +1,10 @@
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from unittest.mock import patch
 
 import pytest
+import sentry_sdk
+from sentry_sdk.transport import Transport
 
 from olympia.lib import sentry
 
@@ -24,17 +28,37 @@ def test_no_task_traces():
     assert sentry.traces_sampler({'parent_sampled': True}) == 0.0
 
 
-def test_init_sentry():
+def _capture_sentry_event():
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.append(envelope.get_event())
+
     dsn = 'https://public@sentry.invalid/42'
     with patch.object(sentry, 'get_secret', return_value=dsn + '\n') as get, \
-            patch.object(sentry.sentry_sdk, 'init') as init:
+            patch('sentry_sdk.transport.HttpTransport', MemoryTransport):
         sentry.init_sentry('test/sentry_dsn', 'abc123')
     get.assert_called_once_with('test/sentry_dsn')
-    options = init.call_args[1]
+    assert sentry_sdk.is_initialized()
+    client = sentry_sdk.get_client()
+    assert isinstance(client.transport, MemoryTransport)
+    options = client.options
     assert options['dsn'] == dsn
-    assert options['release'] == 'abc123'
     assert options['traces_sampler'] is sentry.traces_sampler
     assert options['data_collection']['stack_frame_variables'] is False
+    sentry_sdk.capture_message('ATN startup test')
+    return events
+
+
+def test_init_sentry():
+    # Sentry patches Django and Celery process-wide during initialization.
+    with ProcessPoolExecutor(1, mp_context=get_context('spawn')) as pool:
+        events = pool.submit(_capture_sentry_event).result()
+    assert len(events) == 1
+    assert events[0]['message'] == 'ATN startup test'
+    assert events[0]['release'] == 'abc123'
+    assert events[0]['environment'] == 'production'
 
 
 @pytest.mark.parametrize('value', [None, '  ', {}, 'invalid-dsn'])
